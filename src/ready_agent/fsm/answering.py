@@ -34,6 +34,9 @@ class AnsweringState(ActiveState):
 
     @on(ErrorMessage)
     async def _failed(self, msg: ErrorMessage) -> MachineState[ReadingSession]:
-        # the answer is still on screen: ask about continuing without speaking
+        # The answer may still be playing, or held paused (e.g. a turn that timed out): stop it, as
+        # nothing in CONFIRMING would, so it can neither go on nor hold the speaker's queue. The
+        # answer is still on screen: ask about continuing without speaking.
+        await self.silence()
         await self.send(NotifyErrorCmd(message=f"Could not speak the answer: {msg.error}"))
         return confirming.ConfirmingState(self.machine, interrupts=None, speak_prompt=False)

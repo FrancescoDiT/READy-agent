@@ -89,8 +89,9 @@ class AgentRuntime:
     async def run(self) -> int:
         """The exit code: the one a state gave to machine.finish(), else EXIT_OK when the active
         workers returned and EXIT_FAILED when a worker failed (the failure is already on the bus).
-        Cancelling run() shuts the agent down the same way: active workers first, then the work in
-        flight, then every stop()."""
+        Cancelling run() skips the drain, the way out of a shutdown that hangs: the active workers
+        and the work in flight are cancelled at once, then every started worker's stop() runs, and
+        the cancellation goes on."""
         bus_task = asyncio.create_task(self._bus.run(), name="event-bus")
         started: list[Worker] = []
         try:

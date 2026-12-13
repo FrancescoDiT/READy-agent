@@ -41,6 +41,7 @@ KEYS: Final = (
 )
 IDLE_HINT: Final = "Open a file to have it read aloud."
 LIVE_TITLE: Final = "Reading"
+ANSWER_TITLE: Final = "Answer"
 
 _SPOKEN_BACKGROUND: Final = "#ffd966"
 _SPOKEN_FOREGROUND: Final = "#000000"  # readable on the highlight in light and dark mode alike
@@ -164,7 +165,7 @@ class Window:
         font = tkfont.nametofont("TkTextFont").actual()
         bold = (font["family"], font["size"], "bold")
         self._live_frame, self._live = _panel(root, LIVE_TITLE, row=1, height=12, bold=bold)
-        _, self._answer = _panel(root, "Answer", row=2, height=7, bold=bold)
+        self._answer_frame, self._answer = _panel(root, ANSWER_TITLE, row=2, height=7, bold=bold)
         _, self._heard = _panel(root, "What I understood", row=3, height=5, bold=bold)
         self._status = ttk.Label(root, anchor=tk.W, padding=(8, 2, 8, 6))
         self._status.grid(row=4, column=0, sticky="ew")
@@ -218,14 +219,18 @@ class Window:
         # a panel is refilled only when it changed, so the others keep their scrolling and selection
         if shown is None or view.progress != shown.progress:
             # on the frame, where scrolling to the sentence being spoken cannot hide it
-            self._live_frame.configure(text=f"{LIVE_TITLE}{SEPARATOR}{view.progress}" if view.progress else LIVE_TITLE)
+            self._live_frame.configure(text=_title(LIVE_TITLE, view.progress))
         if shown is None or view.live != shown.live:
             _fill(self._live, view.live)
             if self._live.tag_ranges(SPOKEN):
                 self._live.see(f"{SPOKEN}.last")
                 self._live.see(f"{SPOKEN}.first")
+        if shown is None or view.prompt != shown.prompt:
+            # on the frame too, where no answer, however long, can push it out of sight
+            self._answer_frame.configure(text=_title(ANSWER_TITLE, view.prompt))
         if shown is None or view.answer != shown.answer:
             _fill(self._answer, view.answer)
+            self._answer.see(tk.END)  # an answer too long for the panel is shown from its end
         if shown is None or view.heard != shown.heard:
             _fill(self._heard, view.heard)
             self._heard.see(tk.END)
@@ -286,6 +291,11 @@ def _button(parent: tk.Misc, text: str, command: Callable[[], object]) -> ttk.Bu
 
 def _enable(button: ttk.Button, *, on: bool) -> None:
     button.state(["!disabled"] if on else ["disabled"])
+
+
+def _title(title: str, detail: str) -> str:
+    """A panel's title, with what must stay in sight however its text scrolls (if any)."""
+    return f"{title}{SEPARATOR}{detail}" if detail else title
 
 
 def _talk_text(label: str) -> str:

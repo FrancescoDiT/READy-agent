@@ -1,5 +1,6 @@
 """Unit tests of DocumentConverter: one local file to a Document, and the files it refuses."""
 
+import codecs
 import multiprocessing
 import os
 import tempfile
@@ -16,6 +17,7 @@ from ready_agent.text.convert import ConversionError, DocumentConverter, display
 from ready_agent.text.speech import build_book
 
 PROMPT_S: Final = 5.0  # a stopped conversion ends well within this, whatever the machine
+ENCODED: Final = "Caf\u00e9 society met in the garden.\nThe na\u00efve gardener smiled."  # not ASCII
 _MB: Final = 1024 * 1024
 _WORDS: Final = ("alpha", "beta", "gamma", "delta", "river", "stone", "light", "window", "garden", "paper")
 
@@ -162,6 +164,86 @@ class ConvertTests(ConverterTestCase):
     def test_invalid_utf8_is_replaced_and_a_byte_order_mark_dropped(self) -> None:
         document = self.converter.convert(self.write("a.markdown", b"\xef\xbb\xbfcaf\xe9 ok"), doc_id="d")
         self.assertEqual(document.markdown, "caf� ok")
+
+    def test_text_is_read_in_the_encoding_its_byte_order_mark_names(self) -> None:
+        for mark, encoding in (
+            (codecs.BOM_UTF8, "utf-8"),
+            (codecs.BOM_UTF16_LE, "utf-16-le"),
+            (codecs.BOM_UTF16_BE, "utf-16-be"),
+            (codecs.BOM_UTF32_LE, "utf-32-le"),  # it starts with the UTF-16 LE mark
+            (codecs.BOM_UTF32_BE, "utf-32-be"),
+        ):
+            for name in ("notes.txt", "notes.md"):
+                with self.subTest(encoding=encoding, name=name):
+                    path = self.write(name, mark + ENCODED.encode(encoding))
+                    self.assertEqual(self.converter.convert(path, doc_id="d").markdown, ENCODED)
+
+    def test_utf16_without_a_byte_order_mark_is_told_by_its_zero_bytes(self) -> None:
+        for encoding in ("utf-16-le", "utf-16-be"):
+            with self.subTest(encoding=encoding):
+                path = self.write("notes.txt", ENCODED.encode(encoding))
+                self.assertEqual(self.converter.convert(path, doc_id="d").markdown, ENCODED)
+
+    def test_text_that_is_not_utf8_is_read_as_windows_1252(self) -> None:
+        for encoding in ("cp1252", "latin-1"):
+            with self.subTest(encoding=encoding):
+                path = self.write("notes.txt", ENCODED.encode(encoding))
+                self.assertEqual(self.converter.convert(path, doc_id="d").markdown, ENCODED)
+        # curly quotes and a dash: in Windows-1252, not Latin-1; no two of its bytes are a UTF-8 character
+        quoted = "\u201cCaf\u00e9\u201d \u2013 a word."
+        path = self.write("quoted.md", quoted.encode("cp1252"))
+        self.assertEqual(self.converter.convert(path, doc_id="d").markdown, quoted)
+        undefined = self.write("undefined.md", b"caf\xe9\x81")  # 0x81 is one of the 5 bytes it leaves undefined
+        self.assertEqual(self.converter.convert(undefined, doc_id="d").markdown, "caf\u00e9\ufffd")
+
+    def test_valid_utf8_is_read_as_utf8(self) -> None:
+        path = self.write("notes.md", ENCODED.encode("utf-8"))  # its bytes are valid Windows-1252 too
+        self.assertEqual(self.converter.convert(path, doc_id="d").markdown, ENCODED)
+        ascii_only = self.write("ascii.md", b"Plain words, nothing more.")
+        self.assertEqual(self.converter.convert(ascii_only, doc_id="d").markdown, "Plain words, nothing more.")
+
+    def test_utf8_with_a_few_invalid_bytes_loses_only_those_bytes(self) -> None:
+        good = "It\u2019s \u201cdone\u201d: the caf\u00e9 opened.\n"
+        cafe, emoji = "The caf\u00e9 opened.\n", "Le caf\u00e9, le th\u00e9. Fin \U0001f600"
+        cases = {
+            "a pasted Windows-1252 quote": (good.encode() + b"Then it\x92s over.", good + "Then it\ufffds over."),
+            "a file cut mid-character": ((good + "The end\u2019").encode()[:-1], good + "The end\ufffd"),
+            "one accent and one pasted quote": (cafe.encode() + b"Then it\x92s over.", cafe + "Then it\ufffds over."),
+            "pasted quotes": (
+                "It\u2019s \u201cdone\u201d".encode() + b" \x93x\x94",
+                "It\u2019s \u201cdone\u201d \ufffdx\ufffd",
+            ),
+            "cut in a 4-byte character": (emoji.encode()[:-1], emoji[:-1] + "\ufffd"),
+            "Greek with a pasted quote": (
+                "\u0397 \u03b3\u03c1\u03ae\u03b3\u03bf\u03c1\u03b7 ".encode() + b"\x92",
+                "\u0397 \u03b3\u03c1\u03ae\u03b3\u03bf\u03c1\u03b7 \ufffd",
+            ),
+            "Cyrillic cut mid-character": ("\u0447\u0430\u044e \u0416".encode()[:-1], "\u0447\u0430\u044e \ufffd"),
+            "symbols with a pasted quote": (
+                "If x \u2264 y then f(x) \u2192 f(y)".encode() + b"\x92",
+                "If x \u2264 y then f(x) \u2192 f(y)\ufffd",
+            ),
+        }
+        for case, (data, text) in cases.items():
+            for name in ("notes.txt", "notes.md"):
+                with self.subTest(case, name=name):
+                    self.assertEqual(self.converter.convert(self.write(name, data), doc_id="d").markdown, text)
+
+    def test_windows_1252_text_with_an_accidental_utf8_sequence_is_still_windows_1252(self) -> None:
+        texts = (
+            # "\u00e9", a no-break space and "\u00bb" make a valid UTF-8 character
+            "Il a cri\u00e9\u00a0: \u00ab\u00a0Vive la libert\u00e9\u00a0\u00bb\u00a0! Les \u00e9l\u00e8ves contents.",
+            "He shouted at the caf\u00e9\u2014\u201d and then left. Na\u00efve r\u00e9sum\u00e9.",
+            "Touch\u00e9\u2026\u201d she said. The fianc\u00e9e smiled.",
+            "CAF\u00c9\u2122 et TH\u00c9\u2122 \u2014 menu",  # "\u00c9\u2122" is a valid UTF-8 character
+            "\u2026 voil\u00e0\u00a0\u00bb dit-il. Et caf\u00e9\u00a0\u00bb.",
+            "\u201eFu\u00df\u201c, \u201eGru\u00df\u201c und \u201eSpa\u00df\u201c.",
+            "Caf\u00e9",  # cut short as UTF-8 would be
+        )
+        for text in texts:
+            with self.subTest(text=text[:20]):
+                path = self.write("notes.txt", text.encode("cp1252"))
+                self.assertEqual(self.converter.convert(path, doc_id="d").markdown, text)
 
     def test_html_goes_through_markitdown(self) -> None:
         html = "<html><body><h1>Hello</h1><p>A <a href='https://example.com'>link</a> here.</p></body></html>"

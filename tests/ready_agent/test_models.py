@@ -1,15 +1,19 @@
 """The model files: pinned, verified before every use, downloaded atomically."""
 
+import errno
 import hashlib
 import io
 import os
+import re
+import stat
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
 from contextlib import AbstractContextManager
-from http.client import HTTPMessage
+from http.client import HTTPMessage, IncompleteRead
 from pathlib import Path
+from unittest.mock import patch
 
 from ready_agent import models
 from ready_agent.models import (
@@ -36,6 +40,33 @@ URL = "https://example.invalid/model.onnx"
 
 def refuse(url: str) -> AbstractContextManager[Stream]:
     raise AssertionError(f"unexpected download of {url}")
+
+
+class Reset(io.BytesIO):
+    """A response whose connection is reset after its first chunk."""
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        if self.tell():
+            raise ConnectionResetError(errno.ECONNRESET, os.strerror(errno.ECONNRESET))
+        return super().read(size)
+
+
+class CutShort(io.BytesIO):
+    """A response that ends after its first chunk, before the length it announced."""
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        if self.tell():
+            raise IncompleteRead(b"", len(self.getvalue()) - self.tell())
+        return super().read(size)
+
+
+class DeferredWriteError(io.FileIO):
+    """A file on a file system that reports a failed write only when the file is closed (NFS)."""
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
 
 
 class Server:
@@ -91,6 +122,75 @@ class EnsureFileTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelFileError, "Check the internet connection") as caught:
             ensure_file(self.dir, FILE, URL, fetch=offline)
         self.assertIsInstance(caught.exception.__cause__, urllib.error.URLError)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_connection_lost_during_the_download_is_a_network_failure(self) -> None:
+        with (
+            patch.object(models, "_CHUNK", 1000),
+            self.assertRaisesRegex(ModelFileError, "Could not download model.onnx .*Check the internet connection"),
+        ):
+            ensure_file(self.dir, FILE, URL, fetch=lambda url: Reset(CONTENT))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_full_disk_is_told_as_one_not_as_a_network_failure(self) -> None:
+        for failing in ("fsync", "replace"):
+            full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            with (
+                self.subTest(failing),
+                patch.object(os, failing, side_effect=full),
+                self.assertRaisesRegex(
+                    ModelFileError, f"^Could not save model.onnx in {re.escape(str(self.dir))} .*Free some space"
+                ) as caught,
+            ):
+                ensure_file(self.dir, FILE, URL, fetch=Server(CONTENT))
+            self.assertIs(caught.exception.__cause__, full)
+            self.assertNotIn("internet", str(caught.exception))
+            self.assertEqual(self.leftovers(), [])
+
+    def test_a_write_the_file_system_reports_at_close_is_told_as_a_saving_failure(self) -> None:
+        with (
+            patch.object(os, "fdopen", lambda descriptor, mode: DeferredWriteError(descriptor, mode)),
+            self.assertRaisesRegex(ModelFileError, "^Could not save model.onnx in .*READY_CACHE_DIR") as caught,
+        ):
+            ensure_file(self.dir, FILE, URL, fetch=Server(CONTENT))
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_progress_display_that_fails_is_not_blamed_on_the_network(self) -> None:
+        def stderr_gone(name: str, received: int, expected: int) -> None:
+            raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
+
+        responses: list[io.BytesIO] = []
+
+        def fetch(url: str) -> AbstractContextManager[Stream]:
+            responses.append(io.BytesIO(CONTENT))
+            return responses[-1]
+
+        with self.assertRaises(BrokenPipeError):  # its own failure, as it is
+            ensure_file(self.dir, FILE, URL, fetch=fetch, progress=stderr_gone)
+        self.assertTrue(responses[0].closed)  # the connection was not left open
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_response_cut_short_is_a_network_failure(self) -> None:
+        with (
+            patch.object(models, "_CHUNK", 1000),
+            self.assertRaisesRegex(ModelFileError, "Could not download model.onnx .*Check the internet connection"),
+        ):
+            ensure_file(self.dir, FILE, URL, fetch=lambda url: CutShort(CONTENT))
+        self.assertEqual(self.leftovers(), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes to a read-only directory")
+    def test_an_unwritable_cache_is_named_and_not_blamed_on_the_network(self) -> None:
+        self.dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+        self.addCleanup(self.dir.chmod, stat.S_IRWXU)
+        for directory in (self.dir, self.dir / "kokoro"):  # where the file goes; a directory to create
+            with (
+                self.subTest(directory),
+                self.assertRaisesRegex(
+                    ModelFileError, f"^Could not save model.onnx in {re.escape(str(directory))} .*READY_CACHE_DIR"
+                ),
+            ):
+                ensure_file(directory, FILE, URL, fetch=refuse)
         self.assertEqual(self.leftovers(), [])
 
 

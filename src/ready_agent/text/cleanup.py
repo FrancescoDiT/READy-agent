@@ -31,9 +31,11 @@ _CHARACTERS: Final = str.maketrans(
         "\u00a0": " ",  # no-break space
     }
 )
+# i to xxxix in lower case, as a book numbers its front matter ("IV" is rather a chapter's number)
+_ROMAN_PAGE: Final = r"(?=[ivx])x{0,3}(?:ix|iv|v?i{0,3})"
 _PAGE_NUMBER: Final = re.compile(
-    r"(?i)(?:page\s+)?[-\u2013\u2014(\[]?\s*\d{1,4}\s*[-\u2013\u2014)\]]?"  # "12", "- 12 -", "(12)", "Page 12"
-    r"(?:\s*(?:of|/)\s*\d{1,4})?"  # "12 of 40", "12/40"
+    rf"(?:(?i:page)\s+)?[-\u2013\u2014(\[]?\s*(?:\d{{1,4}}|{_ROMAN_PAGE})\s*[-\u2013\u2014)\]]?"  # "- 12 -", "(iv)"
+    r"(?:\s*(?i:of|/)\s*\d{1,4})?"  # "Page 12 of 40", "12/40"
 )
 _NUMBER: Final = re.compile(r"\d+")
 _PAGE_DIGITS: Final = 4  # a longer number never counts pages
@@ -41,9 +43,13 @@ _MAX_NUMBERS: Final = 3  # past this, one number at a time moves with the page (
 _WORD: Final = re.compile(r"[^\W\d_]+")
 _PAGE_WORDS: Final = frozenset({"page", "pages", "p", "pp", "pg"})
 _SENTENCE_END: Final = re.compile(r"[.!?:;\"'\u201d\u2019)\]]$")
+_ENDS_SENTENCE: Final = re.compile(r"[.!?:;][\"'\u201d\u2019)\]]*$")  # a dash or a number may follow it
 _HYPHENATED: Final = re.compile(r"(?<=[^\W\d_])-[ \t]*\n[ \t]*(?=[a-z])")
-_BULLET: Final = re.compile(r"[•◦▪●‣∙·*\u2013-]\s+(?=\S)")
-_NUMBERED: Final = re.compile(r"(\d{1,3}[.)])\s+(?=\S)")
+_BULLET: Final = re.compile(r"[•◦▪●‣∙·*]\s+(?=\S)")
+_DASH: Final = re.compile(r"[\u2013-]\s+(?=\S)")  # a bullet, or a dash in a sentence wrapped before it
+_NUMBERED: Final = re.compile(r"((\d{1,3})[.)])\s+(?=\S)")
+# a line that ends with the abbreviation of a reference ("see Fig.", "in Eq.") goes on with its number
+_REFERENCE: Final = re.compile(r"\b(?:[Ff]igs?|[Ee]qs?|Arts?|Secs?|Chap|Ch|Nos?|Vols?|pp?|Refs?|Para|cf|Thm|Def)\.$")
 _TEXT_ITEM: Final = re.compile(r"([-*+]|\d{1,3}[.)])[ \t]+(?=\S)")  # a list item as markdown reads one
 _INLINE_MARKUP: Final = re.compile(r"[\\`*_~\[\]<&|]")  # emphasis, strikethrough, code, links, HTML, entities, cells
 _LEADING_MARKUP: Final = re.compile(r"^([ \t]*)([#>+=~-])")  # a heading, quote, list, rule or fence
@@ -133,35 +139,111 @@ def join_hyphenated(text: str) -> str:
 
 def merge_wrapped_lines(text: str) -> str:
     """Rejoin the lines of each paragraph (a blank line separates paragraphs) as markdown. A list
-    item (a bullet or a number at the start of a line) keeps a line of its own, set apart from the
-    prose by a blank line so that markdown reads it as a list; the text itself is escaped, and
-    lines drawn with characters (rules) are dropped."""
+    item (a line starting with a bullet, a dash or a number: see _list_item) keeps a line of its
+    own, set apart from the prose by a blank line so that markdown reads it as a list; the text
+    itself is escaped, and lines drawn with characters (rules) are dropped."""
     blocks: list[str] = []
     for paragraph in _PARAGRAPH_BREAK.split(text):
-        groups: list[list[tuple[str, str]]] = []  # a block's lines as (list marker, text); "" marks prose
-        for raw in paragraph.split("\n"):
-            line = " ".join(raw.split())
-            if not line or _RULE.fullmatch(line):
-                continue
-            marker, words = _list_item(line)
+        # a block's items as (list marker, their lines), joined once: "" marks prose
+        groups: list[list[tuple[str, list[str]]]] = []
+        lines = [line for raw in paragraph.split("\n") if (line := " ".join(raw.split())) and not _RULE.fullmatch(line)]
+        last_number: int | None = None  # the number of the last numbered item of the list going on
+        for position, (line, next_number) in enumerate(zip(lines, _next_numbers(lines), strict=True)):
+            in_list = bool(groups) and bool(groups[-1][0][0])
+            marker, words = _list_item(
+                line,
+                after=lines[position - 1] if position else "",
+                following=lines[position + 1] if position + 1 < len(lines) else "",
+                next_number=next_number,
+                item=groups[-1][-1] if in_list else None,
+                last_number=last_number,
+            )
             if not marker and groups:
-                last, before = groups[-1][-1]
-                groups[-1][-1] = (last, f"{before} {words}")  # a wrapped line of the prose or the list item above
-            elif marker and groups and groups[-1][0][0]:
-                groups[-1].append((marker, words))  # the next item of the same list
+                groups[-1][-1][1].append(words)  # a wrapped line of the prose or the list item above
+            elif marker and in_list:
+                groups[-1].append((marker, [words]))  # the next item of the same list
             else:
-                groups.append([(marker, words)])
-        blocks.extend("\n".join(marker + escape_markdown(words) for marker, words in group) for group in groups)
+                groups.append([(marker, [words])])
+                last_number = None
+            if marker and (number := _item_number(marker)) is not None:
+                last_number = number
+        blocks.extend(
+            "\n".join(marker + escape_markdown(" ".join(item_lines)) for marker, item_lines in group)
+            for group in groups
+        )
     return "\n\n".join(blocks)
 
 
-def _list_item(line: str) -> tuple[str, str]:
-    """(markdown list marker, text) of a list item, ("", line) for prose."""
+def _list_item(
+    line: str,
+    *,
+    after: str,
+    following: str,
+    next_number: int | None,
+    item: tuple[str, list[str]] | None,
+    last_number: int | None,
+) -> tuple[str, str]:
+    """(markdown list marker, text) of a list item, ("", line) for prose. `after` and `following`
+    are the lines around it in the paragraph ("" for none), and `next_number` the number the next
+    numbered line after it starts with; `item` is the list item the line before belongs to, as
+    (marker, lines), None outside a list; `last_number` is that list's last number, if any.
+
+    A bullet always starts an item. A dash or a number may also be prose wrapped before it ("met
+    on Monday and\\n- after a long debate", "shown in Figure\\n3. They"), which must be read as
+    written, so it starts an item only where a list can start or goes on:
+    - at the start of a paragraph, or after a line that ends a sentence (or with ":" or ";"); for a
+      number, not with a reference ("see Fig.\\n3. The data"; see _REFERENCE), unless the next
+      numbered line counts on from it;
+    - before more of the same list: a dash right before a dash, "1." before a "2." (prose is
+      seldom wrapped twice so);
+    - in a list: a dash anywhere (its items often end without punctuation, and wrap), a number
+      after the item numbered one less (see _goes_on).
+    What prose this still reads as a list loses the dash or the number in speech."""
     if bullet := _BULLET.match(line):
         return "- ", line[bullet.end() :]
+    opens = not after or _ENDS_SENTENCE.search(after) is not None
+    if dash := _DASH.match(line):
+        if opens or item is not None or (following[:1] == line[:1] and _DASH.match(following)):
+            return "- ", line[dash.end() :]
+        return "", line
     if number := _NUMBERED.match(line):
-        return f"{number[1]} ", line[number.end() :]
+        text, n = line[number.end() :], int(number[2])
+        if (opens and (next_number == n + 1 or not _REFERENCE.search(after))) or (n == 1 and next_number == 2):
+            return f"{number[1]} ", text
+        if _goes_on(item, last_number, n, text, next_number):
+            return f"{number[1]} ", text
     return "", line
+
+
+def _next_numbers(lines: Sequence[str]) -> list[int | None]:
+    """For each line, the number of the next line after it that starts as a numbered item does
+    ("3. Bake it" is 3), None if no later line does."""
+    found: list[int | None] = []
+    upcoming: int | None = None
+    for line in reversed(lines):
+        found.append(upcoming)
+        if number := _NUMBERED.match(line):
+            upcoming = int(number[2])
+    return found[::-1]
+
+
+def _goes_on(
+    item: tuple[str, list[str]] | None, last_number: int | None, number: int, text: str, next_number: int | None
+) -> bool:
+    """Whether item `number`, starting with `text`, goes on with a list (the steps of a procedure,
+    a table of contents) whose last item is `item` and whose last number is `last_number`: its
+    number counts on, and the line is not the rest of a sentence wrapped before a number ("as in
+    step\\n2. of the guide"). It is not when the item above took one line, when `text` does not
+    start in lower case, when the next numbered line counts on from it, or when the list has
+    counted on before (item 3 and later)."""
+    if item is None or last_number != number - 1:
+        return False
+    return len(item[1]) == 1 or not text[:1].islower() or next_number == number + 1 or number > 2
+
+
+def _item_number(marker: str) -> int | None:
+    """The number of a numbered item's marker ("12. " is 12), None for a bullet or for prose."""
+    return int(marker[:-2]) if marker[:1].isdigit() else None
 
 
 def _forms(line: str, page: int) -> set[str]:

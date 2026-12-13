@@ -74,7 +74,8 @@ class View:
 
     live: tuple[Span, ...]  # the heading, then the paragraph, its spoken sentence tagged SPOKEN
     progress: str  # "Sentence i of N", shown where scrolling cannot hide it; "" when nothing is read
-    answer: tuple[Span, ...]
+    answer: tuple[Span, ...]  # the question, then the answer
+    prompt: str  # "Shall I continue?", shown where scrolling the answer cannot hide it; "" until asked
     heard: tuple[Span, ...]
     status: tuple[str, ...]  # the parts of the status line
     alert: bool  # the status line tells of an error, or of the microphone being off
@@ -96,6 +97,7 @@ class View:
             live=live,
             progress="" if screen.live is None else f"Sentence {screen.live.index + 1} of {screen.live.total}",
             answer=_answer(screen.answer),
+            prompt="" if screen.answer is None or screen.answer.prompt is None else one_line(screen.answer.prompt),
             heard=_heard(screen.heard),
             status=_status(screen),
             alert=screen.error is not None or screen.microphone is not None,
@@ -103,8 +105,9 @@ class View:
             can_continue=screen.can_continue,
             can_stop=screen.is_reading,
             talk_shown=push_to_talk,
-            # Space starts a question, so only during a reading, and only with a microphone to hear it
-            can_talk=push_to_talk and screen.is_reading and screen.microphone is None,
+            # Space starts a question where a barge-in does, and ends what READy listens to (a
+            # question, or the reply to "Shall I continue?"): only with a microphone to hear it
+            can_talk=push_to_talk and screen.microphone is None and (screen.can_ask or screen.listening),
             talk_label=DONE if screen.listening else TALK,
         )
 
@@ -139,7 +142,7 @@ def _live(live: LiveText | None) -> tuple[Span, ...]:
 
 
 def _answer(box: AnswerBox | None) -> tuple[Span, ...]:
-    """The question, the answer while it is spoken, then the prompt to continue under them."""
+    """The question, then the answer; the prompt to continue is View.prompt, out of their way."""
     if box is None:
         return ()
     blocks: list[tuple[Span, ...]] = []
@@ -147,8 +150,6 @@ def _answer(box: AnswerBox | None) -> tuple[Span, ...]:
         blocks.append((Span("You asked: ", (LABEL,)), Span(question)))
     if answer := plain(box.answer):
         blocks.append((Span(answer),))
-    if box.prompt is not None:
-        blocks.append((Span(one_line(box.prompt), (LABEL,)),))
     return _joined(blocks, "\n\n")
 
 

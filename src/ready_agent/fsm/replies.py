@@ -1,6 +1,7 @@
 """How a transcript is understood: a reply to "Shall I continue?", a stop, or a question.
 
-Only short, whole replies count: "yes, but what is RAG?" is a question, not a yes."""
+Only short, whole replies count: "yes, but what is RAG?" is a question, not a yes. The sounds
+Whisper notes in brackets ("(laughs)", "[BLANK_AUDIO]") are not words: "Yes (laughs)" is a yes."""
 
 import re
 from typing import Final
@@ -45,6 +46,20 @@ _NO: Final = frozenset(
     }
 )
 _STOP: Final = frozenset({"stop", "stop reading", "stop please", "please stop"})
+# What Whisper writes for a sound with no words in it (a cough, a breath, a noise the VAD let
+# through): captions of the videos it learnt from. Only a transcript that is nothing else is
+# dropped; with other words around them, they were said.
+_MADE_UP: Final = frozenset(
+    {
+        "you",
+        "thanks for watching",
+        "thank you for watching",
+        "thanks for watching and see you next time",
+        "please subscribe",
+        "subscribe to my channel",
+    }
+)
+_SOUND_NOTE: Final = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*")  # [BLANK_AUDIO], (music), *laughs*
 _NOT_WORD: Final = re.compile(r"[^\w' ]+")
 _LETTER_OR_DIGIT: Final = re.compile(r"[^\W_]")
 
@@ -55,13 +70,15 @@ def normalize(text: str) -> str:
 
 
 def has_words(text: str) -> bool:
-    """False for a transcript of silence or noise: empty, punctuation or symbols only."""
-    return _LETTER_OR_DIGIT.search(text) is not None
+    """False for a transcript of silence or noise: empty, punctuation or symbols only, sounds noted
+    in brackets, or nothing but a phrase Whisper makes up from noise ("Thanks for watching!")."""
+    said = _said(text)
+    return _LETTER_OR_DIGIT.search(said) is not None and normalize(said) not in _MADE_UP
 
 
 def understand_reply(text: str) -> Understood:
     """A transcript heard in CONFIRMING."""
-    words = normalize(text)
+    words = normalize(_said(text))
     if words in _YES:
         return Understood.YES
     if words in _STOP:
@@ -73,4 +90,9 @@ def understand_reply(text: str) -> Understood:
 
 def understand_question(text: str) -> Understood:
     """A transcript heard in LISTENING_Q: only a bare "stop" ends the reading."""
-    return Understood.STOP if normalize(text) == "stop" else Understood.QUESTION
+    return Understood.STOP if normalize(_said(text)) == "stop" else Understood.QUESTION
+
+
+def _said(text: str) -> str:
+    """The transcript without the sounds noted in it."""
+    return _SOUND_NOTE.sub(" ", text)

@@ -8,18 +8,21 @@ import hashlib
 import io
 import logging
 import os
+import signal
 import tempfile
 import threading
+import time
 import tkinter
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 from unittest import mock
 
 from base_agent.runtime import EXIT_FAILED, EXIT_OK
 from ready_agent import cli, models
+from ready_agent.app import Agent
 from ready_agent.audio.speaker import SpeakerError
 from ready_agent.cli import (
     EXIT_USAGE,
@@ -36,6 +39,7 @@ from ready_agent.models import ModelFile, Snapshot, Stream
 from ready_agent.rag.retrieval import Vectors
 from ready_agent.session import EXIT_INTERRUPTED
 from ready_agent.settings import ConfigError, Settings
+from ready_agent.ui.frontend import FrontEnd
 from ready_agent.ui.screen import Action, Screen
 from tests.ready_agent.app_fakes import FakeEmbedder, FakeFrontEnd, FakeParts, settings_for, write_book
 from tests.support import TIMEOUT, until
@@ -86,6 +90,35 @@ def small_models() -> Generator[None]:
         ),
     ):
         yield
+
+
+def wait_for(predicate: Callable[[], object]) -> None:
+    """until() for a thread that is not the event loop's: poll `predicate` for TIMEOUT seconds."""
+    deadline = time.monotonic() + TIMEOUT
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("the condition never came true")
+        time.sleep(0.005)
+
+
+@contextlib.contextmanager
+def built_agents() -> Generator[list[Agent]]:
+    """Every agent the command line builds meanwhile, for a test to watch its state machine."""
+    agents: list[Agent] = []
+    build = cli._build
+
+    def recording(settings: Settings, frontend: FrontEnd, **options: Any) -> Agent:
+        agent = build(settings, frontend, **options)
+        agents.append(agent)
+        return agent
+
+    with mock.patch.object(cli, "_build", recording):
+        yield agents
+
+
+def failed(agents: list[Agent]) -> bool:
+    """The run of the agent built has failed: its machine finished with EXIT_FAILED."""
+    return bool(agents) and agents[0].runtime.machine.exit_code == EXIT_FAILED
 
 
 class Server:
@@ -420,6 +453,49 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, EXIT_OK)
         self.assertEqual(err.getvalue(), f"ready-agent: {STOPPING}\n")
 
+    def test_a_failed_run_cut_short_by_ctrl_c_still_says_why(self) -> None:
+        """The terminal goes away while the book is indexed, and the user presses Ctrl-C as the
+        stopping notice invites: the program exits with 130, and still tells what failed."""
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        err, embedder, fakes = StoppingNotices(), BlockedEmbedder(), FakeParts()
+        embedder.release = fakes.output.closed  # the indexing ends once the run is cancelled
+        parts = dataclasses.replace(fakes.parts, embedder_factory=lambda: embedder)
+        with built_agents() as agents, mock.patch.object(cli, "STOPPING_NOTICE_S", 0.05):
+            user = threading.Thread(target=ctrl_c_after_the_failure, args=(agents, err))
+            user.start()
+            code = read_book(
+                self.settings,
+                FailingWhileIndexing(embedder),
+                (write_book(self.dir),),
+                log=self.log,
+                err=err,
+                parts=parts,
+            )
+            user.join(TIMEOUT)
+        self.assertEqual(code, EXIT_INTERRUPTED)
+        self.assertEqual(
+            err.getvalue(),
+            f"ready-agent: {STOPPING}\n"
+            f"ready-agent: READy stopped after an error: the terminal went away (details in {self.log})\n",
+        )
+
+    def test_a_failed_window_run_cut_short_by_ctrl_c_still_says_why(self) -> None:
+        embedder, fakes = BlockedEmbedder(), FakeParts()
+        embedder.release = fakes.output.closed
+        parts = dataclasses.replace(fakes.parts, embedder_factory=lambda: embedder)
+        with (
+            built_agents() as agents,
+            mock.patch.object(cli, "STOPPING_NOTICE_S", 10 * TIMEOUT),  # only the failure is told
+            self.assertRaises(KeyboardInterrupt),  # main() returns 130 on it
+        ):
+            window = WindowFailingWhileIndexing(embedder, write_book(self.dir), agents)
+            open_window(self.settings, window, log=self.log, err=self.err, parts=parts)
+        self.assertTrue(fakes.output.closed.is_set())  # the run was cancelled: every stop() ran
+        self.assertEqual(
+            self.err.getvalue(),
+            f"ready-agent: READy stopped after an error: the window went away (details in {self.log})\n",
+        )
+
     def test_a_window_that_fails_after_a_recovered_error_is_told_as_the_reason(self) -> None:
         empty = self.dir / "empty.md"
         empty.write_text("")
@@ -512,6 +588,57 @@ class ClosedWhileIndexing(FakeWindow):
         self.controls.act(Action.QUIT)  # what closing the window does
         if not self.closed.wait(TIMEOUT):
             raise AssertionError("the run never closed the window")
+
+
+def ctrl_c_after_the_failure(agents: list[Agent], err: StoppingNotices) -> None:
+    """The user, in a thread of their own: a Ctrl-C once the run has failed and the stopping
+    notice is out."""
+    if err.told.wait(TIMEOUT):
+        wait_for(lambda: failed(agents))
+        os.kill(os.getpid(), signal.SIGINT)
+
+
+class FailingWhileIndexing(FakeFrontEnd):
+    """A terminal that goes away while the book is being indexed."""
+
+    def __init__(self, embedder: BlockedEmbedder) -> None:
+        super().__init__()
+        self.embedder = embedder
+
+    async def run(self) -> None:
+        self.running.set()
+        try:
+            await until(self.embedder.started.is_set)
+            raise RuntimeError("the terminal went away")
+        finally:
+            self.closed.set()
+
+
+class WindowFailingWhileIndexing(FakeWindow):
+    """A window that opens `book` and fails while the book is being indexed. Once READy has
+    stopped after that failure (its machine finished), the user presses Ctrl-C twice in it to cut
+    short the shutdown, which waits for the indexing."""
+
+    def __init__(self, embedder: BlockedEmbedder, book: Path, agents: list[Agent]) -> None:
+        super().__init__()
+        self.embedder = embedder
+        self.book = book
+        self.agents = agents
+
+    async def run(self) -> None:
+        self.running.set()
+        try:
+            await until(self.embedder.started.is_set)
+            raise RuntimeError("the window went away")
+        finally:
+            self.closed.set()
+
+    def mainloop(self) -> None:
+        self.looped = True
+        assert self.controls is not None
+        self.controls.open((self.book,))
+        wait_for(lambda: failed(self.agents))
+        raise KeyboardInterrupt
 
 
 class BrokenWindow(FakeWindow):

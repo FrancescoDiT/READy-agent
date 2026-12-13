@@ -11,6 +11,8 @@ MAX_HEARD: Final = 5  # transcripts kept in the "what I understood" panel, newes
 IDLE: Final = "IDLE"  # the state in which a file can be opened
 CONFIRMING: Final = "CONFIRMING"  # the state in which Enter continues the reading
 FINAL: Final = "FINAL"
+# the states in which a barge-in (Space, in push-to-talk mode) starts a question
+ASKING: Final = frozenset({"READING", "RESUMING", "THINKING", "ANSWERING"})
 
 
 class Action(StrEnum):
@@ -79,6 +81,11 @@ class Screen:
     def is_reading(self) -> bool:
         """A reading is going on, so q can stop it."""
         return self.state not in (IDLE, FINAL)
+
+    @property
+    def can_ask(self) -> bool:
+        """A question can be started now: READy reads, resumes, thinks or answers."""
+        return self.state in ASKING
 
     def hearing(self, heard: Heard) -> Screen:
         """This screen with `heard` added to the transcripts, the oldest dropped past MAX_HEARD."""

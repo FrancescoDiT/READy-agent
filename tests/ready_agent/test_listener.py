@@ -5,7 +5,9 @@ import asyncio
 import concurrent.futures
 import contextlib
 import dataclasses
+import inspect
 import threading
+import time
 import unittest
 from collections.abc import Callable
 from unittest.mock import patch
@@ -29,6 +31,7 @@ from ready_agent.audio.listener import (
     Pcm,
     SoundDeviceInput,
 )
+from ready_agent.audio.speaker import Speaker
 from ready_agent.audio.vad import SAMPLE_RATE, WINDOW
 from tests.ready_agent.test_listener_fakes import (
     TIMING,
@@ -66,7 +69,7 @@ class EngineTestCase(unittest.TestCase):
         self,
         *,
         hands_free: bool = True,
-        echo: EchoReference | None = None,
+        far_rate: int | None = None,
         input_rate: int = SAMPLE_RATE,
         timing: ListenerTiming = TIMING,
     ) -> ListenerEngine:
@@ -74,7 +77,7 @@ class EngineTestCase(unittest.TestCase):
             input_rate=input_rate,
             vad=LoudnessVad(),
             canceller=self.canceller,
-            echo=echo,
+            far_rate=far_rate,
             timing=timing,
             on_barge_in=self.signals.append if hands_free else None,
             on_failure=self.failures.append,
@@ -175,7 +178,7 @@ class CaptureTests(EngineTestCase):
         assert_audio(self, capture.result(0), f.pcm(8, 25 * WINDOW))
 
     def test_a_pause_shorter_than_the_end_silence_is_still_speech_going_on(self) -> None:
-        engine = self.make(hands_free=False)
+        engine = self.make()
         f = self.play(engine, ("quiet", 10), ("loud", 4), ("quiet", 3), ("loud", 2), ("quiet", 6))
         f.to(17)
         capture = future()
@@ -193,13 +196,46 @@ class CaptureTests(EngineTestCase):
         assert_audio(self, capture.result(0), f.pcm(18, 28 * WINDOW))
 
     def test_the_look_back_is_limited_to_the_history(self) -> None:
-        engine = self.make(hands_free=False)
+        engine = self.make()
         f = self.play(engine, ("quiet", 5), ("loud", 35), ("quiet", 5))
         f.to(40)
         capture = future()
         engine.begin(capture)
         f.to(45)
         assert_audio(self, capture.result(0), f.pcm(10, 45 * WINDOW))  # history_s: 30 windows back
+
+    # windows: the narration's echo scored as speech (10-13) just before the capture begins (14),
+    # the user's question after a pause longer than end_silence_s (22-26)
+    ECHO_THEN_QUESTION = (("quiet", 10), ("loud", 4), ("quiet", 8), ("loud", 5), ("quiet", 6))
+
+    def test_push_to_talk_never_takes_the_speech_before_the_capture(self) -> None:
+        engine = self.make(hands_free=False)
+        f = self.play(engine, *self.ECHO_THEN_QUESTION)
+        f.to(14)
+        capture = future()
+        engine.begin(capture)
+        f.to(31)
+        self.assertFalse(capture.done())  # the echo alone did not make an utterance
+        f.to(32)
+        assert_audio(self, capture.result(0), f.pcm(20, 32 * WINDOW))  # the question, with its pre-roll
+
+    def test_push_to_talk_keeps_the_preroll_of_speech_that_starts_with_the_capture(self) -> None:
+        engine = self.make(hands_free=False)
+        f = self.play(engine, ("quiet", 10), ("loud", 5), ("quiet", 10))
+        f.to(11)  # the user starts talking as they press Space
+        capture = future()
+        engine.begin(capture)
+        f.to(20)
+        assert_audio(self, capture.result(0), f.pcm(9, 20 * WINDOW))  # its first window after the begin (11), pre-roll
+
+    def test_hands_free_takes_the_speech_going_on_as_the_barge_in_that_led_to_the_capture(self) -> None:
+        engine = self.make()
+        f = self.play(engine, *self.ECHO_THEN_QUESTION)
+        f.to(14)
+        capture = future()
+        engine.begin(capture)
+        f.to(19)
+        assert_audio(self, capture.result(0), f.pcm(8, 19 * WINDOW))
 
     def test_an_utterance_is_cut_at_the_maximum(self) -> None:
         engine = self.make()
@@ -269,26 +305,32 @@ class CaptureTests(EngineTestCase):
         self.assertFalse(running.done())
 
 
-class EchoAndDeviceTests(EngineTestCase):
-    def test_the_speaker_reference_is_read_10_ms_per_frame_at_its_own_rate(self) -> None:
-        echo = EchoReference(24_000)
-        echo.write(np.full(960, 0.5, dtype=np.float32))  # MAX_FAR_BACKLOG_S
-        f = self.play(self.make(echo=echo), ("quiet", 2))
-        f.to(1)
-        frames = fed(1) // FRAME
-        self.assertEqual(len(self.canceller.far), frames)
-        far, rate = self.canceller.far[0]
-        self.assertEqual((len(far), rate), (240, 24_000))
-        self.assertTrue(np.all(far == 16383))
-        self.assertEqual(len(echo), 960 - frames * 240)
+def level(index: int) -> float:
+    """A reference sample that says which block of the speaker it comes from."""
+    return (index + 1) / 100
 
-    def test_what_the_speaker_played_before_the_listener_started_is_skipped(self) -> None:
-        echo = EchoReference(24_000)
-        echo.write(np.zeros(24_000 - 960, dtype=np.float32))  # a second of silence nobody read
-        echo.write(np.full(960, 0.5, dtype=np.float32))  # what is playing now
-        self.play(self.make(echo=echo), ("quiet", 2)).to(1)
-        far, _ = self.canceller.far[0]
-        self.assertTrue(np.all(far == 16383), "the reference lags behind the echo")
+
+def levels(far: list[tuple[Pcm, int]]) -> list[int]:
+    """The speaker block each frame was cancelled against (-1: silence), from the canceller's record."""
+    return [round(int(frame[0]) / 327.67) - 1 if frame.any() else -1 for frame, _ in far]
+
+
+class EchoAndDeviceTests(EngineTestCase):
+    def test_each_frame_is_cancelled_against_the_reference_that_came_with_its_block(self) -> None:
+        engine = self.make(far_rate=24_000)
+        for block in range(5):
+            engine.audio(np.ones(FRAME, dtype=np.int16), np.full(240, level(block), dtype=np.float32))
+        self.assertEqual(levels(self.canceller.far), [0, 1, 2, 3, 4])
+        far, rate = self.canceller.far[0]
+        self.assertEqual((len(far), rate, int(far[0])), (240, 24_000, 327))
+
+    def test_a_device_at_another_rate_keeps_each_reference_with_its_own_audio(self) -> None:
+        engine = self.make(far_rate=24_000, input_rate=48_000)
+        for block in range(100):  # one second; the resampler holds a few blocks back
+            engine.audio(np.full(480, 100, dtype=np.int16), np.full(240, level(block % 50), dtype=np.float32))
+        frames = self.canceller.frames
+        self.assertTrue(95 <= frames <= 100, frames)
+        self.assertEqual(levels(self.canceller.far), [block % 50 for block in range(frames)])
 
     def test_without_a_reference_the_far_end_is_silence(self) -> None:
         self.play(self.make(), ("quiet", 2)).to(1)
@@ -336,13 +378,52 @@ class ListenerTimingTests(unittest.TestCase):
             with self.subTest(bad), self.assertRaises(ValueError):
                 ListenerTiming(**bad)
 
+    def test_a_stall_limit_must_be_positive(self) -> None:
+        with self.assertRaisesRegex(ValueError, "stall_s"):
+            Listener(FakeMicrophone(), vad=LoudnessVad(), canceller=PassThroughCanceller(), stall_s=0)
+
+    def test_the_microphone_waits_out_a_stall_as_long_as_the_speaker_does(self) -> None:
+        # a stalled microphone is off for the rest of the run: a hiccup the speaker survives must not do that
+        default = inspect.signature(Listener).parameters["stall_s"].default
+        self.assertEqual(default, inspect.signature(Speaker).parameters["stall_s"].default)
+        self.assertGreaterEqual(default, 5.0)
+
+
+class GatedCanceller(PassThroughCanceller):
+    """A PassThroughCanceller that holds the listener's thread while `gate` is clear: a listener
+    that falls behind the microphone."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = threading.Event()
+        self.gate.set()
+
+    def process(self, near: Pcm, far: Pcm, far_rate: int) -> Pcm:
+        self.gate.wait(TIMEOUT)
+        return super().process(near, far, far_rate)
+
 
 class ListenerTests(unittest.IsolatedAsyncioTestCase):
-    def make(self, mic: FakeMicrophone | None = None, vad: LoudnessVad | None = None) -> Listener:
+    def make(
+        self,
+        mic: FakeMicrophone | None = None,
+        vad: LoudnessVad | None = None,
+        *,
+        echo: EchoReference | None = None,
+        stall_s: float = 2.0,
+    ) -> Listener:
         self.mic = mic if mic is not None else FakeMicrophone()
         self.vad = vad if vad is not None else LoudnessVad()
-        self.canceller = PassThroughCanceller()
-        listener = Listener(self.mic, vad=self.vad, canceller=self.canceller, timing=TIMING, output_latency_s=0.1)
+        self.canceller = GatedCanceller()
+        listener = Listener(
+            self.mic,
+            vad=self.vad,
+            canceller=self.canceller,
+            echo=echo,
+            timing=TIMING,
+            output_latency_s=0.1,
+            stall_s=stall_s,
+        )
         self.addCleanup(listener.close)
         return listener
 
@@ -428,6 +509,115 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(MicrophoneError, MIC_STOPPED):
             await listener.capture()
 
+    async def test_a_microphone_that_stops_delivering_without_a_word_is_reported(self) -> None:
+        listener = self.make(stall_s=0.2)
+        failures: list[str] = []
+        listener.open(on_failure=failures.append)
+        Feeder(tape(("quiet", 10)), self.mic.feed).to(5)  # a quiet room, then nothing at all
+        task = await self.begin(listener)
+        with self.assertLogs("ready_agent.audio.listener", "WARNING") as logs:
+            with self.assertRaisesRegex(MicrophoneError, MIC_STOPPED):
+                await asyncio.wait_for(task, TIMEOUT)
+            await until(lambda: failures == [MIC_STOPPED])
+        self.assertIn("no audio for 0.2 s", logs.output[0])
+        self.assertFalse(listener.available)
+
+    async def test_a_barge_in_being_verified_is_cleared_when_the_microphone_stalls(self) -> None:
+        listener = self.make(stall_s=0.2)
+        signals: list[BargeIn] = []
+        listener.open(on_barge_in=signals.append, on_failure=lambda reason: None)
+        with self.assertLogs("ready_agent.audio.listener", "WARNING"):
+            Feeder(tape(("quiet", 10), ("loud", 2)), self.mic.feed).to(11)
+            await until(lambda: signals == [S, C])  # the paused speaker is not left paused
+
+    async def test_a_device_that_has_not_started_yet_is_not_a_stall(self) -> None:
+        listener = self.make(stall_s=0.05)
+        failures: list[str] = []
+        listener.open(on_failure=failures.append)
+        await asyncio.sleep(0.2)  # no block yet: the device may still be starting
+        self.assertEqual(failures, [])
+        self.assertTrue(listener.available)
+
+    async def test_a_steady_microphone_is_never_taken_for_a_stopped_one(self) -> None:
+        listener = self.make(stall_s=0.3)
+        failures: list[str] = []
+        listener.open(on_failure=failures.append)
+        task = await self.begin(listener)
+        for _ in range(30):  # 0.6 s of blocks, one every 20 ms
+            self.mic.feed(np.full(FRAME, 3, dtype=np.int16))
+            await asyncio.sleep(0.02)
+        self.assertEqual(failures, [])
+        self.assertFalse(task.done())  # still waiting for speech
+        listener.cancel_capture()
+        self.assertIsNone(await asyncio.wait_for(task, TIMEOUT))
+
+    async def test_a_pause_shorter_than_the_stall_limit_is_waited_out(self) -> None:
+        listener = self.make(stall_s=1.0)
+        failures: list[str] = []
+        listener.open(on_failure=failures.append)
+        task = await self.begin(listener)
+        block = np.full(FRAME, 3, dtype=np.int16)
+        self.mic.feed(block)
+        await until(lambda: self.canceller.frames > 0)  # the watch has begun
+        await asyncio.sleep(0.3)  # a hiccup: no block at all
+        for _ in range(5):
+            self.mic.feed(block)
+            await asyncio.sleep(0.02)
+        self.assertEqual(failures, [])
+        self.assertTrue(listener.available)
+        listener.cancel_capture()
+        self.assertIsNone(await asyncio.wait_for(task, TIMEOUT))
+
+    async def test_closing_is_neither_slowed_nor_taken_for_a_stall(self) -> None:
+        listener = self.make(stall_s=1.0)
+        failures: list[str] = []
+        listener.open(on_failure=failures.append)
+        Feeder(tape(("quiet", 2)), self.mic.feed).to(1)
+        await until(lambda: self.canceller.frames > 0)  # the watch has begun
+        started = time.monotonic()
+        listener.close()
+        self.assertLess(time.monotonic() - started, 0.5)  # its thread does not wait out the stall
+        self.assertFalse(any(t.name == "ready-listener" for t in threading.enumerate()))
+        self.assertEqual(failures, [])
+
+    async def test_a_listener_that_falls_behind_keeps_each_block_with_its_reference(self) -> None:
+        echo = EchoReference(24_000)
+        listener = self.make(echo=echo)
+        listener.open()
+        self.canceller.gate.clear()  # the listener's thread is busy: 300 ms of blocks queue up
+        for tick in range(30):  # a 10 ms microphone block per tick, a 20 ms speaker block every other tick
+            if tick % 2 == 0:
+                echo.write(np.full(480, level(tick // 2), dtype=np.float32))
+            self.mic.feed(np.full(FRAME, 3, dtype=np.int16))
+        self.canceller.gate.set()
+        await until(lambda: self.canceller.frames == 30)
+        self.assertEqual(levels(self.canceller.far), [tick // 2 for tick in range(30)])
+
+    async def test_what_the_speaker_played_before_the_listener_started_is_skipped(self) -> None:
+        echo = EchoReference(24_000)
+        echo.write(np.zeros(24_000 - 960, dtype=np.float32))  # a second of silence nobody read
+        echo.write(np.full(960, 0.5, dtype=np.float32))  # what is playing now: MAX_FAR_BACKLOG_S
+        listener = self.make(echo=echo)
+        listener.open()
+        self.mic.feed(np.full(FRAME, 3, dtype=np.int16))
+        await until(lambda: self.canceller.frames == 1)
+        far, rate = self.canceller.far[0]
+        self.assertEqual((len(far), rate), (240, 24_000))  # 10 ms, at the reference's own rate
+        self.assertTrue(np.all(far == 16383), "the reference lags behind the echo")
+        self.assertEqual(len(echo), 960 - 240)
+
+    async def test_the_reference_of_a_device_at_another_rate_is_as_long_as_its_blocks(self) -> None:
+        echo = EchoReference(24_000)
+        listener = self.make(FakeMicrophone(22_050), echo=echo)
+        listener.open()
+        taken: list[int] = []
+        for _ in range(100):  # 10 ms blocks of 220 samples: 239.46 samples of the reference each
+            echo.write(np.zeros(960 - len(echo), dtype=np.float32))  # MAX_FAR_BACKLOG_S is waiting
+            self.mic.feed(np.full(220, 3, dtype=np.int16))
+            taken.append(960 - len(echo))
+        self.assertEqual(taken[:3], [239, 239, 240])
+        self.assertEqual(sum(taken), 100 * 220 * 24_000 // 22_050)  # the remainders add up: no drift
+
     async def test_a_failing_vad_is_reported_as_a_microphone_error(self) -> None:
         listener = self.make(vad=LoudnessVad(fail=True))
         failures: list[str] = []
@@ -480,6 +670,44 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
         await until(lambda: signals == [S])  # barge-in is back: nothing is capturing
 
 
+def hold_the_gil(seconds: float) -> None:
+    """Keep every other Python thread waiting for about `seconds`: one long builtin call, as a
+    native library that does not release the GIL makes."""
+    probe = 1_000_000
+    started = time.perf_counter()
+    sum(range(probe))
+    sum(range(round(probe * seconds / (time.perf_counter() - started))))
+
+
+class HeldUpProcessTests(unittest.TestCase):
+    def test_a_process_held_up_past_the_stall_limit_is_not_a_stopped_microphone(self) -> None:
+        mic, canceller = FakeMicrophone(), PassThroughCanceller()
+        listener = Listener(mic, vad=LoudnessVad(), canceller=canceller, timing=TIMING, stall_s=0.1)
+        self.addCleanup(listener.close)
+        failures: list[str] = []
+        listener.open(on_failure=failures.append)
+        delivering = threading.Event()
+        delivering.set()
+
+        def device() -> None:  # PortAudio's thread: a block every 10 ms, while it gets the GIL
+            while delivering.is_set():
+                mic.feed(np.full(FRAME, 3, dtype=np.int16))
+                time.sleep(0.01)
+
+        feeder = threading.Thread(target=device, daemon=True)
+        feeder.start()
+        started = time.monotonic()
+        while not canceller.frames and time.monotonic() - started < TIMEOUT:
+            time.sleep(0.001)  # the watch has begun
+        hold_the_gil(0.3)  # the listener's thread wakes up past the stall limit, as the device does
+        time.sleep(0.2)
+        delivering.clear()
+        feeder.join(TIMEOUT)
+        listener.close()
+        self.assertEqual(failures, [])
+        self.assertGreater(canceller.frames, 10)
+
+
 class SoundDeviceInputTests(unittest.TestCase):
     def test_opens_at_16_khz_when_the_device_supports_it_and_hands_over_copies(self) -> None:
         blocks: list[np.ndarray] = []
@@ -516,11 +744,13 @@ class SoundDeviceInputTests(unittest.TestCase):
         ):
             stream_class.return_value.latency = 0.01
             mic = SoundDeviceInput()
+            rates_at_start: list[int] = []  # the first blocks may come before start() returns
+            stream_class.return_value.start.side_effect = lambda: rates_at_start.append(mic.sample_rate)
             mic.open(lambda block: None, lambda: None)
         self.assertEqual(
             (stream_class.call_args.kwargs["samplerate"], stream_class.call_args.kwargs["blocksize"]), (48_000, 480)
         )
-        self.assertEqual(mic.sample_rate, 48_000)
+        self.assertEqual((mic.sample_rate, rates_at_start), (48_000, [48_000]))
 
     def test_a_device_that_cannot_open_is_a_clear_microphone_error(self) -> None:
         with (

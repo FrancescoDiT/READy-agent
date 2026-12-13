@@ -14,7 +14,7 @@ class IngestingState(ActiveState):
     retrieval (RagToolWorker). One turn for both steps; a failure of either is IngestionFailed."""
 
     name = "INGESTING"
-    timeout = 1800.0  # embedding a long book on the CPU, and the first-run model downloads
+    timeout = 1800.0  # converting every file, then embedding a long book on the CPU (models are fetched before)
 
     def __init__(self, machine: ReadyMachine, *, files: tuple[Path, ...]) -> None:
         super().__init__(machine)

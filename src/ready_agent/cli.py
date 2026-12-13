@@ -34,7 +34,6 @@ from ready_agent.session import EXIT_INTERRUPTED
 from ready_agent.settings import ConfigError, Settings
 from ready_agent.text.convert import SUPPORTED_EXTENSIONS
 from ready_agent.ui.frontend import FrontEnd
-from ready_agent.workers.react.outcome import RunOutcome
 
 if TYPE_CHECKING:
     from ready_agent.app import Agent, Parts
@@ -206,13 +205,12 @@ def read_book(
         settings, frontend, files=files, handle_sigint=True, parts=parts, on_closed=stopping.front_end_closed
     )
     try:
-        code = asyncio.run(agent.runtime.run())
+        return asyncio.run(agent.runtime.run())
     except KeyboardInterrupt:  # before the front-end took Ctrl-C over, or after it closed: the runtime was cancelled
-        code = EXIT_INTERRUPTED
+        return EXIT_INTERRUPTED
     finally:
         stopping.run_over()
-    _tell(agent.outcome, code, log=log, err=err)
-    return code
+        _tell(agent, log=log, err=err)
 
 
 def open_window(
@@ -221,7 +219,8 @@ def open_window(
     """Runs READy in `window`: Tk keeps the main thread (macOS requires it), and the runtime's event
     loop runs in a second thread. The window is shown once READy has started, so a start failure
     is told on `err` instead of leaving an idle window behind. A KeyboardInterrupt (a Ctrl-C the
-    window does not handle) is raised once READy has stopped: main() returns 130 on it."""
+    window does not handle) is raised once READy has stopped and what it must tell is told: main()
+    returns 130 on it."""
     ready = threading.Event()
     agent = _build(settings, window, parts=parts, on_started=ready.set)
 
@@ -248,11 +247,9 @@ def open_window(
         raise
     finally:
         stopping.run_over()
+        _tell(agent, log=log, err=err)
     code = thread.result()
-    if code is None:
-        code = EXIT_INTERRUPTED
-    _tell(agent.outcome, code, log=log, err=err)
-    return code
+    return EXIT_INTERRUPTED if code is None else code
 
 
 def _cancel_until_over(thread: _LoopThread) -> None:
@@ -276,11 +273,14 @@ def _build(settings: Settings, frontend: FrontEnd, **options: Any) -> Agent:
         raise ConfigError(f"the settings do not fit together: {exc}") from exc
 
 
-def _tell(outcome: RunOutcome, code: int, *, log: Path, err: TextIO) -> None:
-    """After the front-end has closed: why the run could not start, or the error that ended it."""
+def _tell(agent: Agent, *, log: Path, err: TextIO) -> None:
+    """After the front-end has closed: why the run could not start, or the error that ended it.
+    The machine's exit code says whether the run failed, also when a Ctrl-C then cut its shutdown
+    short (the program exits with 130, and the failure is still told)."""
+    outcome = agent.outcome
     if outcome.start_failure is not None:
         message = f"READy could not start: {outcome.start_failure}"
-    elif code == EXIT_FAILED:
+    elif agent.runtime.machine.exit_code == EXIT_FAILED:
         message = outcome.last_error or "READy stopped after an error"
     else:
         return

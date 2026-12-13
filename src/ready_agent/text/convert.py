@@ -3,13 +3,15 @@
 Only local files are read, never URLs, and only regular files of the supported types up to a
 size limit. The file is opened once, without following a final symbolic link and without waiting
 (a FIFO or a device would block forever), and every check is made on what was opened, so the file
-cannot be swapped between the checks and the reading. Markdown and plain text are read directly.
-PDF, Word and HTML files are parsed by third-party code that a crafted file can drive to exhaust
-memory or time, so they are parsed in a child process with a timeout and a memory cap (see
-isolation.py and extract.py), from the bytes read here."""
+cannot be swapped between the checks and the reading. Markdown and plain text are read directly,
+in the encoding their bytes show. PDF, Word and HTML files are parsed by third-party code that a
+crafted file can drive to exhaust memory or time, so they are parsed in a child process with a
+timeout and a memory cap (see isolation.py and extract.py), from the bytes read here."""
 
+import codecs
 import logging
 import os
+import re
 import stat
 import threading
 from functools import partial
@@ -35,6 +37,27 @@ _ARCHIVE_READS: Final = 2  # markitdown inflates the parts of a Word file twice:
 _MEMORY_PER_BYTE: Final = 40  # a parser's memory for each byte of a file at the size cap
 _MIN_MEMORY_BYTES: Final = 1024 * _BYTES_PER_MB
 _OPEN_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+# byte order marks, UTF-32 first: BOM_UTF32_LE starts with BOM_UTF16_LE
+_BYTE_ORDER_MARKS: Final = (
+    (codecs.BOM_UTF32_LE, "utf-32-le"),
+    (codecs.BOM_UTF32_BE, "utf-32-be"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+    (codecs.BOM_UTF8, "utf-8"),
+)
+_SNIFF_BYTES: Final = 4096  # how much of a text without a byte order mark shows whether it is UTF-16
+# Once bytes are decoded from UTF-8 with "surrogateescape", each byte that is not UTF-8 is a lone
+# surrogate. A common character in UTF-8 (an accent, a curly quote, a dash, an arrow or a math
+# sign, an emoji) is bytes that Windows-1252 reads as "Ã©" or "â€”": text hardly ever
+# holds those, while an accented letter followed by punctuation (Windows-1252 "É™", or "é", a
+# no-break space and "»") can happen to be valid UTF-8, but mostly reads as one character from
+# far beyond Western text, alone. So the evidence of UTF-8 is a common character, or a word of
+# characters beyond ASCII (Greek, Cyrillic, Chinese).
+_UTF8_EVIDENCE: Final = re.compile(
+    r"[\u00a0-\u017f\u2010-\u205e\u20ac\u2122\u2190-\u22ff\U0001f000-\U0001faff]|[^\x00-\x7f\udc80-\udcff]{2,}"
+)
+_MULTIBYTE: Final = re.compile(r"[^\x00-\x7f\udc80-\udcff]")
+_NOT_UTF8: Final = re.compile(r"[\udc80-\udcff]")
 
 _log = logging.getLogger(__name__)
 
@@ -176,5 +199,42 @@ class DocumentConverter:
 
 
 def _decode(data: bytes) -> str:
-    """The file as UTF-8, a byte order mark dropped and invalid bytes replaced."""
-    return data.decode("utf-8-sig", errors="replace")
+    """A text file's bytes as text: in the encoding its byte order mark names (the mark dropped);
+    else as UTF-16 when the zero bytes of ASCII text in UTF-16 show (Windows' "Unicode" text);
+    else as UTF-8 when it is UTF-8 cut short in its last character, with a multi-byte character
+    before it, or mostly UTF-8: the characters that show it is (see _UTF8_EVIDENCE) are at least as
+    many as its bytes that are not (a pasted Windows-1252 quote); else as Windows-1252, the 8-bit
+    encoding of Western text on Windows, which Latin-1 text also reads as. Bytes the encoding
+    cannot read are replaced with U+FFFD. Matches are counted, not collected: a 50 MB file can
+    hold millions."""
+    for mark, encoding in _BYTE_ORDER_MARKS:
+        if data.startswith(mark):
+            return data[len(mark) :].decode(encoding, errors="replace")
+    if utf16 := _utf16_without_mark(data[:_SNIFF_BYTES]):
+        return data.decode(utf16, errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        # final=False leaves out a sequence the end of the data cuts short
+        text = codecs.getincrementaldecoder("utf-8")("surrogateescape").decode(data, final=False)
+        if _NOT_UTF8.search(text) is None:
+            utf8 = _MULTIBYTE.search(text) is not None  # cut short
+        else:
+            evidence = sum(match.end() - match.start() for match in _UTF8_EVIDENCE.finditer(text))
+            utf8 = evidence > 0 and evidence >= sum(1 for _ in _NOT_UTF8.finditer(text))
+        if utf8:
+            return data.decode("utf-8", errors="replace")  # only the invalid bytes are lost, not every accent
+        return data.decode("cp1252", errors="replace")  # it leaves 5 of the 256 bytes undefined
+
+
+def _utf16_without_mark(sample: bytes) -> str | None:
+    """The UTF-16 codec of `sample` ("utf-16-le" or "utf-16-be") when most of its odd or of its
+    even bytes are zero, and not the others, as in mostly-ASCII text in UTF-16; text in UTF-8 or
+    in an 8-bit encoding has no zero byte."""
+    pairs = len(sample) // 2
+    even, odd = sample[0 : 2 * pairs : 2].count(0), sample[1 : 2 * pairs : 2].count(0)
+    if 2 * odd > pairs > 2 * even:
+        return "utf-16-le"
+    if 2 * even > pairs > 2 * odd:
+        return "utf-16-be"
+    return None

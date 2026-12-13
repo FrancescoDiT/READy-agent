@@ -483,13 +483,26 @@ class AnsweringTests(FsmTestCase):
 
     async def test_a_failure_to_speak_still_asks_on_screen(self) -> None:
         await self.to_answering()
-        await self.send(
-            ErrorMessage(source="SpeakerWorker", error=RuntimeError("busy"), request_id=self.rid(SpeakAnswerCmd))
-        )
+        answer_turn = self.rid(SpeakAnswerCmd)
+        await self.send(ErrorMessage(source="SpeakerWorker", error=RuntimeError("busy"), request_id=answer_turn))
         self.assertEqual(self.state, "CONFIRMING")
+        self.assertEqual(self.last(StopTTSCmd).cancels, answer_turn)  # whatever is left of the answer
         self.assertEqual(self.count(SpeakPromptCmd), 0)
         self.assertEqual(self.count(CaptureUtteranceCmd), 2)
         self.assertEqual(self.count(ShowContinuePromptCmd), 1)
+
+    async def test_an_answer_that_outlives_its_turn_is_stopped(self) -> None:
+        """Still playing, or held paused, when the turn times out: nothing in CONFIRMING would stop
+        it, and the speaker plays one order at a time, so the next resume would wait behind it."""
+        await self.to_answering()
+        answer_turn = self.rid(SpeakAnswerCmd)
+        await self.send(ErrorMessage(source="StateMachine", error=TurnTimeoutError("300s"), request_id=answer_turn))
+        self.assertEqual(self.state, "CONFIRMING")
+        stop = self.last(StopTTSCmd)
+        self.assertEqual((stop.cancels, stop.request_id), (answer_turn, answer_turn))
+        self.assertLess(self.seen.index(stop), self.seen.index(self.last(CaptureUtteranceCmd)))
+        await self.send(StopRequested())  # and q in CONFIRMING has nothing of the answer left to stop
+        self.assertEqual(self.state, "IDLE")
 
 
 class ConfirmingTests(FsmTestCase):
@@ -503,6 +516,17 @@ class ConfirmingTests(FsmTestCase):
         self.assertEqual(self.rid(CaptureUtteranceCmd), turn)
         await self.send(UtteranceCaptured(audio=b"\x00", sample_rate=SAMPLE_RATE, request_id=turn))
         self.assertEqual(self.rid(TranscribeCmd), turn)
+
+    async def test_each_capture_of_the_reply_is_shown_as_listening(self) -> None:
+        """So that the screen says READy listens, and Space reads "Done"; the answer stays shown."""
+        await self.to_confirming()
+        start = len(self.seen)
+        turn = self.rid(SpeakPromptCmd)
+        await self.send(PromptSpoken(request_id=turn))
+        await self.send(EmptyTranscript(request_id=turn))
+        shown = [type(m) for m in self.seen[start:] if isinstance(m, ShowListeningUI | CaptureUtteranceCmd)]
+        self.assertEqual(shown, [ShowListeningUI, CaptureUtteranceCmd] * 2)
+        self.assertEqual(self.count(HideAnswerBoxCmd), 0)
 
     async def test_silence_listens_again(self) -> None:
         await self.to_confirming()
@@ -546,7 +570,7 @@ class ConfirmingTests(FsmTestCase):
     async def test_failed_captures_retry_a_few_times_then_wait_for_the_keys(self) -> None:
         await self.to_confirming()
         await self.send(PromptSpoken(request_id=self.rid(SpeakPromptCmd)))
-        captures = self.count(CaptureUtteranceCmd)
+        captures, listening = self.count(CaptureUtteranceCmd), self.count(ShowListeningUI)
         turn = self.rid(SpeakPromptCmd)
         for _ in range(MAX_VOICE_FAILURES + 2):
             await self.send(
@@ -554,6 +578,7 @@ class ConfirmingTests(FsmTestCase):
             )
         self.assertEqual(self.state, "CONFIRMING")
         self.assertEqual(self.count(CaptureUtteranceCmd), captures + MAX_VOICE_FAILURES)
+        self.assertEqual(self.count(ShowListeningUI), listening + MAX_VOICE_FAILURES)
         self.assertIn("press Enter", self.last(NotifyErrorCmd).message)
         self.assertEqual(self.count(StopCaptureCmd), 0)  # every failed capture had ended
         await self.send(ContinueRequested())

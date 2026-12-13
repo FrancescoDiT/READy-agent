@@ -162,6 +162,20 @@ class EmptyAnswerTests(ServiceTestCase):
                 assert completion is not None
                 self.assertEqual(completion.prompt_tokens, USAGE["prompt_tokens"])
 
+    async def test_an_empty_answer_says_to_ask_another_way_unless_the_token_limit_cut_it(self) -> None:
+        self.server.content = ""
+        self.assertEqual(str(await self.failure()), "the model gave an empty answer; try asking another way")
+        self.server.finish_reason = "length"  # e.g. a reasoning model that spent the budget thinking
+        error = await self.failure(self.service(max_completion_tokens=200))
+        self.assertIsInstance(error, EmptyAnswerError)
+        self.assertEqual(
+            str(error),
+            "the model used all 200 completion tokens before it answered; raise READY_MAX_COMPLETION_TOKENS",
+        )
+        completion = cast(EmptyAnswerError, error).completion
+        assert completion is not None
+        self.assertEqual(completion.finish_reason, "length")  # still traced as billed
+
     async def test_a_reply_without_choices_is_an_empty_answer(self) -> None:
         self.server.choices = []
         error = await self.failure()

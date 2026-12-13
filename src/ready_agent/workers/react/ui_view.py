@@ -4,10 +4,11 @@ from dataclasses import replace
 from typing import Final
 
 from base_agent.agent.messages import StateTransition
-from base_agent.bus import Outbox, on
+from base_agent.bus import ErrorMessage, Outbox, on
 from base_agent.workers import ReactiveWorker
 from ready_agent.messages import (
     AudioUnavailable,
+    CaptureUtteranceCmd,
     HideAnswerBoxCmd,
     HideLiveUI,
     IngestProgress,
@@ -17,6 +18,7 @@ from ready_agent.messages import (
     ShowListeningUI,
     ShowLiveSentenceCmd,
     ShowTranscriptCmd,
+    TranscribeCmd,
 )
 from ready_agent.session import CaptureMode
 from ready_agent.ui.frontend import FrontEnd
@@ -26,6 +28,7 @@ INGESTING: Final = "INGESTING"  # the state whose steps the status line shows as
 LISTENING: Final = "LISTENING_Q"
 _FRESH_START: Final = frozenset({INGESTING, LISTENING})  # a new reading, or a new question
 _MICROPHONE: Final = "microphone"
+_HEARING: Final = (CaptureUtteranceCmd, TranscribeCmd)  # the orders of a state that listens
 
 
 class UiViewWorker(ReactiveWorker):
@@ -36,10 +39,13 @@ class UiViewWorker(ReactiveWorker):
     before it). No reaction awaits: each one replaces the Screen and renders it in the order the
     bus dispatched the messages, and render() only hands the Screen over.
 
-    Some fields outlive the message that set them, and are cleared by the state machine's moves:
+    Some fields outlive the message that set them, and are cleared later, mostly by the state
+    machine's moves:
     - `listening` on every transition, since a capture that heard nothing, or failed, leaves no
-      transcript to clear it;
-    - `activity` when INGESTING is left, since ingestion is then over;
+      transcript to clear it; and as soon as a capture or a transcription fails, since CONFIRMING
+      stays and may listen no more (a state that listens again says so again);
+    - `activity` when INGESTING is left, since ingestion is then over (and only INGESTING shows
+      the steps of an ingestion);
     - `error` when a new reading (INGESTING) or a new question (LISTENING_Q) begins, so the
       failure that ended a reading stays readable in IDLE, and one that broke a question stays
       until the next question replaces it."""
@@ -85,6 +91,11 @@ class UiViewWorker(ReactiveWorker):
     async def _heard(self, msg: ShowTranscriptCmd, out: Outbox) -> None:
         self._show(self._screen.hearing(Heard(text=msg.text, understood=msg.understood)))
 
+    @on(ErrorMessage)
+    async def _failed(self, msg: ErrorMessage, out: Outbox) -> None:
+        if self._screen.listening and msg.trigger in _HEARING:
+            self._show(replace(self._screen, listening=False))
+
     @on(ShowAnswerBoxCmd)
     async def _answer(self, msg: ShowAnswerBoxCmd, out: Outbox) -> None:
         self._show(replace(self._screen, answer=AnswerBox(question=msg.question, answer=msg.answer)))
@@ -105,7 +116,11 @@ class UiViewWorker(ReactiveWorker):
 
     @on(IngestProgress)
     async def _progress(self, msg: IngestProgress, out: Outbox) -> None:
-        self._show(replace(self._screen, activity=msg.message))
+        # An ingestion left behind (a Stop, say) stops at its next check, but a step it reported
+        # before that can arrive late: in IDLE it would stay on the status line until the next
+        # reading began. In INGESTING, a newer conversion has stopped the older one.
+        if self._screen.state == INGESTING:
+            self._show(replace(self._screen, activity=msg.message))
 
     @on(AudioUnavailable)
     async def _audio(self, msg: AudioUnavailable, out: Outbox) -> None:

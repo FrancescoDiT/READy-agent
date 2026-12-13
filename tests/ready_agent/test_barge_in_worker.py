@@ -2,14 +2,16 @@
 
 import asyncio
 import contextlib
+import threading
+from collections.abc import Callable
 
 from base_agent.bus import Outbox
-from ready_agent.audio.listener import MIC_STOPPED, MIC_UNAVAILABLE, MicrophoneError
+from ready_agent.audio.listener import MIC_STOPPED, MIC_UNAVAILABLE, MicrophoneError, Pcm
 from ready_agent.messages import AudioUnavailable, BargeInCleared, BargeInDetected, BargeInSuspected
 from ready_agent.session import CaptureMode
 from ready_agent.workers.act.barge_in import BargeInWorker
 from tests.ready_agent.test_listener_fakes import FakeMicrophone, Feeder, LoudnessVad, SpyListener, tape
-from tests.support import BusTestCase, until
+from tests.support import TIMEOUT, BusTestCase, until
 
 
 class BrokenVad(LoudnessVad):
@@ -17,14 +19,35 @@ class BrokenVad(LoudnessVad):
         raise OSError("the VAD model is missing")
 
 
+class SlowMicrophone(FakeMicrophone):
+    """A FakeMicrophone whose open() takes until the test releases it (a device, or macOS asking
+    for the permission, that takes a moment)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.opening = threading.Event()
+        self.release = threading.Event()
+
+    def open(self, on_block: Callable[[Pcm], None], on_stopped: Callable[[], None]) -> None:
+        self.opening.set()
+        self.release.wait(TIMEOUT)
+        super().open(on_block, on_stopped)
+
+
+def listener_threads() -> list[threading.Thread]:
+    return [thread for thread in threading.enumerate() if thread.name == "ready-listener"]
+
+
 class BargeInWorkerTests(BusTestCase):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
         self.run_bus()
 
-    async def start(self, mode: CaptureMode, mic: FakeMicrophone | None = None) -> BargeInWorker:
+    async def start(
+        self, mode: CaptureMode, mic: FakeMicrophone | None = None, *, stall_s: float = 2.0
+    ) -> BargeInWorker:
         self.mic = mic if mic is not None else FakeMicrophone()
-        self.listener = SpyListener(self.mic)
+        self.listener = SpyListener(self.mic, stall_s=stall_s)
         worker = BargeInWorker(self.listener, capture_mode=mode)
         await worker.start()
         self.addAsyncCleanup(worker.stop)
@@ -68,6 +91,14 @@ class BargeInWorkerTests(BusTestCase):
             await until(lambda: self.of(AudioUnavailable))
         self.assertEqual(self.of(AudioUnavailable)[0].reason, MIC_STOPPED)
 
+    async def test_a_microphone_that_goes_quiet_without_a_word_is_reported(self) -> None:
+        await self.start(CaptureMode.HANDS_FREE, stall_s=0.1)
+        with self.assertLogs("ready_agent.audio.listener", "WARNING"):
+            Feeder(tape(("quiet", 10), ("loud", 2)), self.mic.feed).to(11)  # a suspicion, then nothing
+            await until(lambda: self.of(AudioUnavailable))
+        self.assertEqual(self.of(AudioUnavailable)[0].reason, MIC_STOPPED)
+        await until(lambda: self.barge_ins() == [BargeInSuspected, BargeInCleared])  # the narration goes on
+
     async def test_stop_closes_the_microphone(self) -> None:
         worker = await self.start(CaptureMode.HANDS_FREE)
         await worker.stop()
@@ -78,3 +109,21 @@ class BargeInWorkerTests(BusTestCase):
         listener = SpyListener(FakeMicrophone(), vad=BrokenVad())
         with self.assertRaisesRegex(OSError, "VAD model is missing"):
             await BargeInWorker(listener, capture_mode=CaptureMode.HANDS_FREE).start()
+        self.assertFalse(listener.available)
+        with self.assertRaises(RuntimeError):  # closed: nothing can open it behind the runtime's back
+            listener.open()
+
+    async def test_a_start_cancelled_while_the_microphone_opens_leaves_nothing_open(self) -> None:
+        mic = SlowMicrophone()
+        self.addCleanup(mic.release.set)
+        listener = SpyListener(mic)
+        start = asyncio.create_task(BargeInWorker(listener, capture_mode=CaptureMode.HANDS_FREE).start())
+        await asyncio.to_thread(mic.opening.wait, TIMEOUT)
+        start.cancel()  # Ctrl-C during start-up: the runtime will not call stop() for this worker
+        with self.assertRaises(asyncio.CancelledError):
+            await start
+        mic.release.set()  # the open goes on in its thread, and opens the device
+        await until(lambda: mic.closed == 2)  # by the cancelled start, then by open() for what it opened
+        self.assertEqual(mic.opened, 1)
+        self.assertFalse(listener.available)
+        await until(lambda: not listener_threads())

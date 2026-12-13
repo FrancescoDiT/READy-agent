@@ -98,11 +98,39 @@ class LivePanel(VerticalScroll):
             )
 
 
+class AnswerPanel(VerticalScroll):
+    """The question and the answer, which may not fit: the panel takes at most half the terminal.
+
+    Each new answer is shown from its end, and the panel stays at the end while the layout changes
+    (the terminal resized, the text wrapping anew) until the user scrolls it (Textual's anchor). The
+    prompt to continue is on the panel's border, where no answer can push it out of sight."""
+
+    def __init__(self) -> None:
+        super().__init__(id="answer", classes="panel")
+        self.border_title = "Answer"
+        self._spans: tuple[Span, ...] = ()
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="answer-text")
+
+    def on_mount(self) -> None:
+        self.anchor()
+
+    def show(self, spans: tuple[Span, ...], prompt: str) -> None:
+        self.border_subtitle = Content(prompt)
+        if spans == self._spans:
+            return  # another panel changed: the user's own scrolling is left alone
+        self._spans = spans
+        self.query_one("#answer-text", Static).update(_content(spans))
+        self.scroll_end(animate=False)  # once the new text is laid out; anchored again if it was let go
+
+
 class ReadyApp(App[None]):
     """The three panels, the status line and a footer of the keys that work now.
 
     The paragraph being read scrolls and keeps the sentence being spoken in view (LivePanel);
-    "Sentence i of N" is on the panel's border, so neither is ever out of sight.
+    "Sentence i of N" is on the panel's border, so neither is ever out of sight. The answer scrolls
+    too, shown from its end, and "Shall I continue?" is on its panel's border (AnswerPanel).
 
     It never exits by itself: every way out (Esc, Ctrl-D, Ctrl-C, and Textual's own Ctrl-Q) is
     reported to `controls` as an Action, and the run decides; TerminalUI.run exits the app when the
@@ -120,6 +148,8 @@ class ReadyApp(App[None]):
     #answer {
         height: auto;
         max-height: 50%;
+        scrollbar-size-vertical: 1;
+        border-subtitle-style: bold;
     }
     #heard {
         height: auto;
@@ -151,10 +181,10 @@ class ReadyApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield LivePanel()
-        for panel_id, title in (("answer", "Answer"), ("heard", "What I understood")):
-            panel = Static(id=panel_id, classes="panel")
-            panel.border_title = title
-            yield panel
+        yield AnswerPanel()
+        heard = Static(id="heard", classes="panel")
+        heard.border_title = "What I understood"
+        yield heard
         yield Static(id="status")
         yield Footer()
 
@@ -176,7 +206,7 @@ class ReadyApp(App[None]):
         live = self.query_one(LivePanel)
         live.border_subtitle = Content(view.progress)
         live.show(view.live)
-        self.query_one("#answer", Static).update(_content(view.answer))
+        self.query_one(AnswerPanel).show(view.answer, view.prompt)
         self.query_one("#heard", Static).update(_content(view.heard))
         self.query_one("#status", Static).update(Content.styled(view.status_line, _ALERT if view.alert else ""))
         self._shown = view

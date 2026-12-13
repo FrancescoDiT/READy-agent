@@ -158,7 +158,14 @@ class OpenAIService:
         response = await self._create([_to_param(m) for m in messages])
         completion = self._completion(response, time.monotonic() - started)
         if not completion.text.strip():
-            raise EmptyAnswerError("the model gave an empty answer; try asking another way", completion=completion)
+            if completion.finish_reason == "length":  # e.g. a reasoning model that spent them all thinking
+                message = (
+                    f"the model used all {self._max_completion_tokens} completion tokens before it answered; "
+                    "raise READY_MAX_COMPLETION_TOKENS"
+                )
+            else:
+                message = "the model gave an empty answer; try asking another way"
+            raise EmptyAnswerError(message, completion=completion)
         return completion
 
     async def aclose(self) -> None:

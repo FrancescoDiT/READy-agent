@@ -71,9 +71,10 @@ class Indexer:
         """The chunks of `book`. CPU work: call it in a thread for a long book."""
         return get_chunker(self._chunker).chunk(book_documents(book))
 
-    def build(self, book: Book, chunks: list[Chunk]) -> BookIndex:
-        """The index of `book` over `chunks`. Blocking: a dense retriever embeds every chunk."""
-        retriever = get_retriever(self._retriever, chunks, self._get_embedder)
+    def build(self, book: Book, chunks: list[Chunk], *, cancelled: threading.Event | None = None) -> BookIndex:
+        """The index of `book` over `chunks`. Blocking: a dense retriever embeds every chunk, which
+        takes minutes for a long book; setting `cancelled` stops it soon, with IndexingAbandoned."""
+        retriever = get_retriever(self._retriever, chunks, self._get_embedder, cancelled=cancelled)
         if self._dense and chunks:
             self._model_used = True
         return BookIndex(sentence_count=len(book), chunks=tuple(chunks), retriever=retriever, top_k=self._top_k)

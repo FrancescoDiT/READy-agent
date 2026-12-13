@@ -89,7 +89,7 @@ class RealSpeechTests(unittest.TestCase):
             input_rate=SAMPLE_RATE,
             vad=SileroVad(0.5),
             canceller=LiveKitEchoCanceller(),
-            echo=None,
+            far_rate=None,
             timing=ListenerTiming(),
             on_barge_in=None,
             on_failure=failures.append,

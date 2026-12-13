@@ -2,6 +2,7 @@
 
 import os
 import re
+import threading
 import unittest
 import zlib
 from functools import partial
@@ -13,10 +14,12 @@ import numpy as np
 from ready_agent.models import ensure_embedding_model
 from ready_agent.rag.contracts import Chunk
 from ready_agent.rag.retrieval import (
+    EMBED_BATCH,
     BM25Retriever,
     EmbeddingModelError,
     FastEmbedEmbedder,
     HybridRRFRetriever,
+    IndexingAbandoned,
     Vectors,
 )
 from ready_agent.settings import Settings
@@ -154,6 +157,62 @@ class HybridTests(unittest.TestCase):
     def test_bad_fusion_parameters_are_refused(self) -> None:
         with self.assertRaises(ValueError):
             HybridRRFRetriever([], HashingEmbedder(), depth=0)
+
+
+class AbandoningEmbedder(HashingEmbedder):
+    """Sets `cancelled` while it embeds batch number `at` (1-based), as a newer book would."""
+
+    def __init__(self, cancelled: threading.Event, *, at: int) -> None:
+        super().__init__()
+        self.cancelled = cancelled
+        self.at = at
+
+    def embed(self, texts: list[str]) -> Vectors:
+        if len(self.calls) + 1 == self.at:
+            self.cancelled.set()
+        return super().embed(texts)
+
+
+class BatchTests(unittest.TestCase):
+    TEXTS = tuple(f"chunk number {n} about topic{n}" for n in range(2 * EMBED_BATCH + 5))
+
+    def test_the_chunks_are_embedded_in_batches_and_ranked_as_one_matrix(self) -> None:
+        embedder = HashingEmbedder(dims=1024)
+        retriever = HybridRRFRetriever(chunks_of(*self.TEXTS), embedder)
+        self.assertEqual([len(call) for call in embedder.calls], [EMBED_BATCH, EMBED_BATCH, 5])
+        self.assertEqual([text for call in embedder.calls for text in call], list(self.TEXTS))
+        for position in (3, len(self.TEXTS) - 1):  # in the first batch and in the last
+            self.assertEqual(retriever.dense_ranked(self.TEXTS[position])[0], position)
+
+    def test_setting_cancelled_stops_the_embedding_before_the_next_batch(self) -> None:
+        cancelled = threading.Event()
+        embedder = AbandoningEmbedder(cancelled, at=1)
+        with self.assertRaises(IndexingAbandoned):
+            HybridRRFRetriever(chunks_of(*self.TEXTS), embedder, cancelled=cancelled)
+        self.assertEqual(len(embedder.calls), 1)  # the batch at work ends, no other starts
+
+    def test_an_index_abandoned_before_it_starts_embeds_nothing(self) -> None:
+        cancelled = threading.Event()
+        cancelled.set()
+        embedder = HashingEmbedder()
+        with self.assertRaises(IndexingAbandoned):
+            HybridRRFRetriever(chunks_of("a"), embedder, cancelled=cancelled)
+        self.assertEqual(embedder.calls, [])
+
+    def test_the_event_never_stops_a_query(self) -> None:
+        cancelled = threading.Event()
+        retriever = HybridRRFRetriever(chunks_of("red apples", "green pears"), HashingEmbedder(), cancelled=cancelled)
+        cancelled.set()  # e.g. by the end of the ingestion that built it
+        self.assertEqual(ids(retriever.retrieve("pears", top_k=1)), ["c1"])
+
+    def test_batches_of_different_sizes_are_refused(self) -> None:
+        class Shrinking(HashingEmbedder):
+            def embed(self, texts: list[str]) -> Vectors:
+                self.dims -= 1  # every batch one dimension less
+                return super().embed(texts)
+
+        with self.assertRaisesRegex(ValueError, "different sizes"):
+            HybridRRFRetriever(chunks_of(*self.TEXTS), Shrinking())
 
 
 class FastEmbedEmbedderTests(unittest.TestCase):

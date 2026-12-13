@@ -51,6 +51,12 @@ class BargeInWorker(ActiveWorker):
         except MicrophoneError as exc:
             _log.warning("voice input is off: %s", exc)
             self._events.put_nowait(AudioUnavailable(device="microphone", reason=str(exc)))
+        except BaseException:
+            # failed, or cancelled while the device opens (Ctrl-C at start-up): the runtime will not
+            # call stop() for a worker that did not start, and the open may still be going on in
+            # its thread. Closed now, the listener closes what that open opens.
+            await asyncio.to_thread(self._listener.close)
+            raise
 
     async def run(self, out: Outbox) -> None:
         while True:

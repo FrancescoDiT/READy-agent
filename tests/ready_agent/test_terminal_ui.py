@@ -21,10 +21,11 @@ from ready_agent.messages import Understood
 from ready_agent.session import CaptureMode
 from ready_agent.ui.panels import DONE, SPOKEN, TALK, Span
 from ready_agent.ui.screen import CONFIRMING, IDLE, Action, AnswerBox, Heard, LiveText, Screen
-from ready_agent.ui.terminal import LivePanel, ReadyApp, TerminalUI, spoken_rows
+from ready_agent.ui.terminal import AnswerPanel, LivePanel, ReadyApp, TerminalUI, spoken_rows
 from tests.support import until
 
 READING = Screen(capture_mode=CaptureMode.PUSH_TO_TALK, state="READING")
+PROMPT = "Shall I continue?"
 HOSTILE = "Run [bold]x[/] then \x1b[2J\x9b31m \u202eand\u202c \x07 done"
 SHOWN = "Run [bold]x[/] then [2J31m and done"  # the controls dropped, the whitespace collapsed
 UNSAFE = frozenset(map(chr, (*range(0x20), *range(0x7F, 0xA0), *range(0x202A, 0x202F), *range(0x2066, 0x206A))))
@@ -71,6 +72,18 @@ def in_view(app: ReadyApp, position: int) -> bool:
     return f"a{position:02d}" in shown and f"z{position:02d}." in shown
 
 
+def long_answer(last: str) -> str:
+    """An answer of the longest kind the model gives (200 tokens), which ends with `last`."""
+    return " ".join(["The chapter says that retrieval grounds each answer in passages of the book."] * 10 + [last])
+
+
+def confirming(answer: str, *, prompt: str | None = PROMPT) -> Screen:
+    """READy asks whether to continue after `answer`, and listens to the reply."""
+    live = LiveText("Chapter", ("One sentence.", "Two sentences."), position=0, index=0, total=2)
+    box = AnswerBox("What does the chapter say about retrieval?", answer, prompt)
+    return replace(READING, state=CONFIRMING, live=live, answer=box, listening=prompt is not None)
+
+
 class TerminalUITests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.ui = TerminalUI()
@@ -105,6 +118,11 @@ class TerminalUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.press(READING, "space"), [Action.TALK])
         self.assertEqual(await self.press(replace(READING, listening=True), "space"), [Action.TALK])  # done talking
 
+    async def test_space_works_only_where_it_does_something(self) -> None:
+        self.assertEqual(await self.press(replace(READING, state="INGESTING"), "space"), [])
+        self.assertEqual(await self.press(confirming("Yes.", prompt=None), "space"), [])  # the prompt is spoken
+        self.assertEqual(await self.press(confirming("Yes."), "space"), [Action.TALK])  # done replying
+
     async def test_every_way_out_is_reported_not_taken(self) -> None:
         actions = await self.press(READING, "escape", "ctrl+d", "ctrl+q", "ctrl+c")
         self.assertEqual(actions, [Action.QUIT, Action.QUIT, Action.QUIT, Action.INTERRUPT])
@@ -115,9 +133,14 @@ class TerminalUITests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertNotIn("enter", self.ui.app.screen.active_bindings)
             self.assertNotIn("q", self.ui.app.screen.active_bindings)
-            self.ui.render(replace(READING, state=CONFIRMING))
+            self.ui.render(replace(READING, state=CONFIRMING))  # "Shall I continue?" being spoken
+            await pilot.pause()
+            self.assertTrue({"enter", "q", "escape"} <= set(self.ui.app.screen.active_bindings))
+            self.assertNotIn("space", self.ui.app.screen.active_bindings)
+            self.ui.render(replace(READING, state=CONFIRMING, listening=True))  # then READy listens to the reply
             await pilot.pause()
             self.assertTrue({"enter", "q", "space", "escape"} <= set(self.ui.app.screen.active_bindings))
+            self.assertEqual(self.ui.app.screen.active_bindings["space"].binding.description, DONE)
 
     async def test_the_footer_names_what_space_does_now_as_the_window_does(self) -> None:
         self.ui.render(READING)
@@ -145,7 +168,8 @@ class TerminalUITests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(text_of(self.ui.app, "live-text"), "Intro\n\nOne. Two.")
             self.assertEqual(self.ui.app.query_one("#live", VerticalScroll).border_subtitle, "Sentence 5 of 9")
-            self.assertEqual(text_of(self.ui.app, "answer"), "You asked: why?\n\nBecause.\n\nShall I continue?")
+            self.assertEqual(text_of(self.ui.app, "answer-text"), "You asked: why?\n\nBecause.")
+            self.assertEqual(self.ui.app.query_one(AnswerPanel).border_subtitle, PROMPT)
             self.assertEqual(text_of(self.ui.app, "heard"), "question: why?")
             self.assertEqual(
                 text_of(self.ui.app, "status"),
@@ -165,7 +189,7 @@ class TerminalUITests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             for panel in ("live-text", "heard", "status"):
                 self.assertIn(SHOWN, text_of(self.ui.app, panel))
-            for panel in ("live-text", "answer", "heard", "status"):
+            for panel in ("live-text", "answer-text", "heard", "status"):
                 shown = text_of(self.ui.app, panel)
                 self.assertIn("[bold]x[/]", shown)
                 self.assertFalse(UNSAFE - {"\n"} & set(shown), ascii(shown))
@@ -216,6 +240,42 @@ class TerminalUITests(unittest.IsolatedAsyncioTestCase):
             self.ui.render(replace(READING, live=replace(live, position=31, index=31)))  # the next sentence
             await pilot.pause()
             self.assertTrue(in_view(self.ui.app, 31))
+
+    async def test_a_long_answer_never_hides_the_prompt_nor_its_own_end(self) -> None:
+        for size in ((80, 24), (100, 30)):
+            ui = TerminalUI()
+            async with ui.app.run_test(size=size) as pilot:
+                ui.render(confirming(long_answer("LAST."), prompt=None))  # the answer, being spoken
+                await pilot.pause()
+                self.assertIn("LAST.", on_screen(ui.app), size)
+                ui.render(confirming(long_answer("LAST.")))  # then READy asks whether to continue
+                await pilot.pause()
+                shown = on_screen(ui.app)
+                self.assertIn(PROMPT, shown, size)
+                self.assertIn("LAST.", shown, size)
+                self.assertIn("One sentence.", shown, size)  # the reading keeps its room
+                self.assertRegex(shown, rf"space\s+{DONE}")
+
+    async def test_each_new_answer_is_shown_from_its_end_and_the_users_scrolling_kept_meanwhile(self) -> None:
+        async with self.ui.app.run_test(size=(80, 24)) as pilot:
+            self.ui.render(confirming(long_answer("FIRST."), prompt=None))
+            await pilot.pause()
+            panel = self.ui.app.query_one(AnswerPanel)
+            self.assertGreater(panel.max_scroll_y, 0)  # it does not fit: the panel scrolls
+            self.assertEqual(panel.scroll_y, panel.max_scroll_y)
+            panel.scroll_home(animate=False, immediate=True)  # the user scrolls up to read it again
+            await pilot.pause()
+            self.ui.render(confirming(long_answer("FIRST.")))  # only the prompt and the status change
+            await pilot.pause()
+            self.assertEqual(panel.scroll_y, 0)
+            self.assertIn(PROMPT, on_screen(self.ui.app))
+            self.ui.render(confirming(long_answer("SECOND."), prompt=None))  # the next answer
+            await pilot.pause()
+            self.assertEqual(panel.scroll_y, panel.max_scroll_y)
+            self.assertIn("SECOND.", on_screen(self.ui.app))
+            await pilot.resize_terminal(70, 20)  # it stays at the end as the text wraps anew
+            await pilot.pause()
+            self.assertIn("SECOND.", on_screen(self.ui.app))
 
     async def test_a_terminal_too_small_for_the_text_still_runs(self) -> None:
         live = LiveText("Chapter", paragraph(40), position=30, index=30, total=40)

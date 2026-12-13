@@ -137,9 +137,13 @@ class FakeMicrophone:
 class SpyListener(Listener):
     """A Listener on fakes that tells the test what its adapters asked of it."""
 
-    def __init__(self, mic: FakeMicrophone, vad: LoudnessVad | None = None) -> None:
+    def __init__(self, mic: FakeMicrophone, vad: LoudnessVad | None = None, *, stall_s: float = 2.0) -> None:
         super().__init__(
-            mic, vad=vad if vad is not None else LoudnessVad(), canceller=PassThroughCanceller(), timing=TIMING
+            mic,
+            vad=vad if vad is not None else LoudnessVad(),
+            canceller=PassThroughCanceller(),
+            timing=TIMING,
+            stall_s=stall_s,
         )
         self.barge_in_enabled: bool | None = None
         self.captures = 0  # capture() calls: each has queued its order when this counts it

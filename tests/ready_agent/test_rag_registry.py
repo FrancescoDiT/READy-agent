@@ -1,11 +1,12 @@
 """Unit tests of the strategy registry: the names the settings accept, and the strategies they make."""
 
+import threading
 import unittest
 
 from ready_agent import settings
 from ready_agent.rag.chunking import SentenceWindowChunker
 from ready_agent.rag.registry import CHUNKERS, RETRIEVERS, get_chunker, get_retriever, uses_embedder
-from ready_agent.rag.retrieval import BM25Retriever, Embedder, HybridRRFRetriever
+from ready_agent.rag.retrieval import BM25Retriever, Embedder, HybridRRFRetriever, IndexingAbandoned
 from tests.ready_agent.test_retrieval import HashingEmbedder, chunks_of
 
 
@@ -35,6 +36,14 @@ class RegistryTests(unittest.TestCase):
         self.assertIsInstance(hybrid, HybridRRFRetriever)
         self.assertEqual(len(made), 1)
         self.assertTrue(uses_embedder("hybrid_rrf"))
+
+    def test_a_set_event_stops_the_retriever_that_embeds_and_not_bm25(self) -> None:
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(IndexingAbandoned):
+            get_retriever("hybrid_rrf", chunks_of("a"), HashingEmbedder, cancelled=cancelled)
+        bm25 = get_retriever("bm25", chunks_of("a"), HashingEmbedder, cancelled=cancelled)  # fast: not stopped
+        self.assertEqual([c.chunk_id for c in bm25.retrieve("a")], ["c0"])
 
     def test_an_unknown_name_lists_the_valid_ones(self) -> None:
         for call in (

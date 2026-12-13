@@ -5,12 +5,33 @@ import unittest
 from dataclasses import replace
 from typing import Final
 
-from ready_agent.messages import Understood
+from base_agent.bus.handlers import handlers_of, resolve
+from ready_agent.fsm.answering import AnsweringState
+from ready_agent.fsm.confirming import ConfirmingState
+from ready_agent.fsm.idle import IdleState
+from ready_agent.fsm.ingesting import IngestingState
+from ready_agent.fsm.listening import ListeningState
+from ready_agent.fsm.reading import ReadingState
+from ready_agent.fsm.resuming import ResumingState
+from ready_agent.fsm.thinking import ThinkingState
+from ready_agent.messages import BargeInDetected, Understood
 from ready_agent.session import CaptureMode
 from ready_agent.ui.panels import DIM, DONE, HEADING, LABEL, SPOKEN, TALK, Span, View, one_line, plain
-from ready_agent.ui.screen import CONFIRMING, FINAL, IDLE, Action, AnswerBox, Heard, LiveText, Screen
+from ready_agent.ui.screen import ASKING, CONFIRMING, FINAL, IDLE, Action, AnswerBox, Heard, LiveText, Screen
 
 READING: Final = "READING"
+INGESTING: Final = "INGESTING"
+LISTENING: Final = "LISTENING_Q"
+STATES: Final = (
+    IdleState,
+    IngestingState,
+    ReadingState,
+    ListeningState,
+    ThinkingState,
+    AnsweringState,
+    ConfirmingState,
+    ResumingState,
+)
 PTT: Final = CaptureMode.PUSH_TO_TALK
 HANDS_FREE: Final = CaptureMode.HANDS_FREE
 HOSTILE: Final = "\x1b]0;owned\x07\x1b[31m[bold red]x[/] \x9b2J\u202eevil\u2066\x00\ud800\x7f"
@@ -100,17 +121,46 @@ class ViewTests(unittest.TestCase):
         for state in (IDLE, FINAL):
             self.assertFalse(View.of(Screen(PTT, state=state)).can_talk, state)
 
-    def test_answer_then_the_continue_prompt(self) -> None:
+    def test_space_starts_a_question_where_a_barge_in_does(self) -> None:
+        """The states that start a question on BargeInDetected, which Space is in push-to-talk mode."""
+        asking = {state.name for state in STATES if resolve(handlers_of(state), BargeInDetected) is not None}
+        self.assertEqual(asking, ASKING)
+        for state in STATES:
+            view = View.of(Screen(PTT, state=state.name))
+            self.assertEqual(view.can_talk, state.name in ASKING, state.name)
+            self.assertEqual(view.talk_label, TALK, state.name)
+
+    def test_space_ends_what_ready_listens_to(self) -> None:
+        """A question in LISTENING_Q, or the reply to "Shall I continue?" in CONFIRMING; not while the
+        prompt is spoken, nor once voice replies are off: then nothing listens, and Space does nothing."""
+        for state in (LISTENING, CONFIRMING):
+            listening = View.of(Screen(PTT, state=state, listening=True))
+            self.assertEqual((listening.can_talk, listening.talk_label), (True, DONE), state)
+            self.assertIn("listening", listening.status)
+            self.assertFalse(View.of(Screen(PTT, state=state)).can_talk, state)
+        self.assertFalse(View.of(Screen(PTT, state=CONFIRMING, listening=True, microphone="denied")).can_talk)
+
+    def test_ingesting_offers_no_space(self) -> None:
+        view = View.of(Screen(PTT, state=INGESTING, activity="Converting a.md (1/1)"))
+        self.assertTrue(view.talk_shown and view.can_stop)
+        self.assertFalse(view.can_talk)
+
+    def test_answer_with_the_continue_prompt_apart(self) -> None:
         box = AnswerBox("Why?", "Because.\nThat is all.")
-        self.assertEqual(text(View.of(reading(answer=box)).answer), "You asked: Why?\n\nBecause.\nThat is all.")
-        prompted = View.of(Screen(PTT, state=CONFIRMING, answer=AnswerBox("Why?", "Because.", "Shall I continue?")))
-        self.assertEqual(text(prompted.answer), "You asked: Why?\n\nBecause.\n\nShall I continue?")
-        self.assertEqual(tagged(prompted.answer, LABEL), ["You asked: ", "Shall I continue?"])
+        view = View.of(reading(answer=box))
+        self.assertEqual((text(view.answer), view.prompt), ("You asked: Why?\n\nBecause.\nThat is all.", ""))
+        prompted = View.of(
+            Screen(PTT, state=CONFIRMING, listening=True, answer=AnswerBox("Why?", "Because.", "Shall I\ncontinue?"))
+        )
+        self.assertEqual(text(prompted.answer), "You asked: Why?\n\nBecause.")  # the answer is still shown
+        self.assertEqual(tagged(prompted.answer, LABEL), ["You asked: "])
+        self.assertEqual(prompted.prompt, "Shall I continue?")  # on one line, where scrolling cannot hide it
         self.assertTrue(prompted.can_continue and prompted.can_stop)
+        self.assertEqual(View.of(Screen(PTT, state=CONFIRMING)).prompt, "")
 
     def test_a_prompt_alone_is_shown_alone(self) -> None:
         view = View.of(Screen(PTT, state=CONFIRMING, answer=AnswerBox("", "", "Shall I continue?")))
-        self.assertEqual(text(view.answer), "Shall I continue?")
+        self.assertEqual((view.answer, view.prompt), ((), "Shall I continue?"))
 
     def test_each_transcript_is_labelled_with_how_it_was_read(self) -> None:
         heard = (Heard("what is a qubit", Understood.QUESTION), Heard("yes please", Understood.YES))
@@ -142,7 +192,7 @@ class ViewTests(unittest.TestCase):
             error=HOSTILE,
         )
         view = View.of(screen)
-        for shown in (text(view.live), text(view.answer), text(view.heard), view.status_line):
+        for shown in (text(view.live), text(view.answer), view.prompt, text(view.heard), view.status_line):
             self.assertFalse(UNSAFE - {"\n"} & set(shown), ascii(shown))
             self.assertIn("[bold red]x[/]", shown)  # markup stays visible text
 
@@ -153,7 +203,12 @@ class ViewTests(unittest.TestCase):
         ways_out = {Action.QUIT, Action.INTERRUPT}
         self.assertEqual(allowed(Screen(PTT)), ways_out)
         self.assertEqual(allowed(reading()), ways_out | {Action.STOP, Action.TALK})
-        self.assertEqual(allowed(Screen(PTT, state=CONFIRMING)), ways_out | {Action.CONTINUE, Action.STOP, Action.TALK})
+        self.assertEqual(allowed(Screen(PTT, state=INGESTING)), ways_out | {Action.STOP})
+        self.assertEqual(allowed(Screen(PTT, state=CONFIRMING)), ways_out | {Action.CONTINUE, Action.STOP})
+        self.assertEqual(
+            allowed(Screen(PTT, state=CONFIRMING, listening=True)),
+            ways_out | {Action.CONTINUE, Action.STOP, Action.TALK},
+        )
         self.assertEqual(allowed(reading(microphone="off")), ways_out | {Action.STOP})
         self.assertEqual(allowed(reading(capture_mode=HANDS_FREE)), ways_out | {Action.STOP})
         self.assertEqual(allowed(Screen(PTT, state=FINAL)), ways_out)

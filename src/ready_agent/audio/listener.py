@@ -2,16 +2,19 @@
 
 One Listener serves the whole app (the barge-in worker opens it, the utterance worker captures
 with it). Its audio never touches the event loop: PortAudio's callback only queues each 10 ms
-block, and the listener's own thread cleans it (echo cancellation against what the speaker plays),
-runs the VAD and decides. Captures come back to asyncio as thread-safe futures, barge-in signals
-as callbacks from that thread. The decisions count time in samples heard, not wall time, so the
-same audio always gives the same decisions."""
+block, with what the speaker played while it was recorded, and the listener's own thread cleans it
+(echo cancellation against that), runs the VAD and decides. Captures come back to asyncio as
+thread-safe futures, barge-in signals as callbacks from that thread. The decisions count time in
+samples heard, not wall time, so the same audio always gives the same decisions. Only a device
+that stops delivering blocks at all is noticed on the wall clock."""
 
 import asyncio
 import concurrent.futures
 import logging
 import queue
 import threading
+import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
@@ -22,7 +25,7 @@ import numpy.typing as npt
 import sounddevice as sd
 from livekit import rtc
 
-from ready_agent.audio.echo import EchoReference
+from ready_agent.audio.echo import EchoReference, Samples
 from ready_agent.audio.vad import SAMPLE_RATE, WINDOW
 
 FRAME: Final = SAMPLE_RATE // 100  # 10 ms: the unit of the echo canceller
@@ -32,6 +35,9 @@ MIC_UNAVAILABLE: Final = (
 )
 MIC_STOPPED: Final = "The microphone stopped: check that it is connected, then restart READy"
 MIC_OFF: Final = "The microphone is off: use the keys"
+# A stall is confirmed by one more wait this long. When the whole process was held up (stopped, or
+# a native call kept the GIL), the listener's thread may run again before PortAudio's callback does.
+_STALL_RECHECK_S: Final = 0.1
 
 _log = logging.getLogger(__name__)
 
@@ -39,7 +45,6 @@ type Pcm = npt.NDArray[np.int16]
 type Capture = concurrent.futures.Future[bytes | None]
 
 _EMPTY: Final[Pcm] = np.zeros(0, dtype=np.int16)
-_NO_ECHO: Final[Pcm] = np.zeros(FRAME, dtype=np.int16)
 
 
 class MicrophoneError(Exception):
@@ -59,7 +64,9 @@ class AudioInput(Protocol):
     """A capture device that delivers mono 16-bit blocks from its own thread."""
 
     @property
-    def sample_rate(self) -> int: ...
+    def sample_rate(self) -> int:
+        """The rate of the blocks, already right when the first block is delivered."""
+        ...
 
     @property
     def latency_s(self) -> float: ...
@@ -173,13 +180,13 @@ class SoundDeviceInput:
             )
         except (sd.PortAudioError, ValueError) as exc:
             raise self._unavailable(exc) from exc
+        self.sample_rate = rate  # before start(): the first blocks may come before start() returns
         try:
             stream.start()
         except sd.PortAudioError as exc:
             stream.close()
             raise self._unavailable(exc) from exc
         self._stream = stream
-        self.sample_rate = rate
         self.latency_s = float(stream.latency)
 
     def close(self) -> None:
@@ -195,8 +202,9 @@ class SoundDeviceInput:
         return SAMPLE_RATE
 
     def _callback(self, indata: npt.NDArray[np.int16], frames: int, time: object, status: object) -> None:
-        # PortAudio's thread: copy and hand over, nothing else. An overflow only drops samples,
-        # and the listener's clock is the audio itself.
+        # PortAudio's thread: copy and hand over, nothing slow (the listener takes the block's echo
+        # reference here too, and queues both). An overflow only drops samples, and the listener's
+        # clock is the audio itself.
         if self._on_block is not None:
             self._on_block(indata[:, 0].copy())
 
@@ -205,6 +213,28 @@ class SoundDeviceInput:
         if isinstance(exc, ValueError) and self._device is not None:
             return MicrophoneError(f"Microphone {self._device!r} not found: check the input device setting")
         return MicrophoneError(MIC_UNAVAILABLE)
+
+
+class _EchoTap:
+    """Takes from the echo reference, in PortAudio's thread, what the speaker played while each
+    microphone block was recorded. Taken then, and not when the listener's thread gets to the
+    block, the reference stays with its block however far that thread falls behind.
+
+    The speaker writes ahead in blocks of its own; a backlog beyond MAX_FAR_BACKLOG_S (what it wrote
+    before the listener started, or clock drift) is dropped, or the reference would reach the echo
+    canceller after its echo, where it cannot cancel anything. Only PortAudio's thread calls take()."""
+
+    def __init__(self, echo: EchoReference) -> None:
+        self._echo = echo
+        self._backlog = round(echo.sample_rate * MAX_FAR_BACKLOG_S)
+        self._owed = 0  # reference samples owed to the blocks so far, times the input rate
+
+    def take(self, samples: int, input_rate: int) -> Samples:
+        """The reference of a block of `samples` at `input_rate`: as long as the block, at the
+        reference's rate (the remainders carried over, so no rate pair drifts)."""
+        self._echo.trim(self._backlog)
+        count, self._owed = divmod(self._owed + samples * self._echo.sample_rate, input_rate)
+        return self._echo.read(count)
 
 
 class _StreamResampler:
@@ -285,8 +315,13 @@ class ListenerEngine:
     sentence of the user fires once; a clearance waits `cooldown_s`.
 
     Capture: from the onset of the speech, minus the pre-roll, until `end_silence_s` of silence
-    or `max_utterance_s` in all. Speech already going on when the capture begins (the user who
-    barged in is still talking) is taken from its onset, out of the history."""
+    or `max_utterance_s` in all. With barge-in (hands-free), speech already going on when the
+    capture begins (the user who barged in is still talking) is taken from its onset, out of the
+    history. Without (push-to-talk), what came before the capture is READy's own narration, whose
+    echo the VAD may still score as speech: the capture starts at its own first speech window.
+
+    Echo cancellation: each microphone frame is cleaned against the speaker's audio that came with
+    its block (`far`, at `far_rate`; without a reference, against silence)."""
 
     def __init__(
         self,
@@ -294,19 +329,24 @@ class ListenerEngine:
         input_rate: int,
         vad: VoiceDetector,
         canceller: EchoCanceller,
-        echo: EchoReference | None,
+        far_rate: int | None,
         timing: ListenerTiming,
         on_barge_in: Callable[[BargeIn], None] | None,
         on_failure: Callable[[str], None],
     ) -> None:
         self._vad = vad
         self._canceller = canceller
-        self._echo = echo
         self._on_barge_in = on_barge_in
         self._on_failure = on_failure
         self._resampler = None if input_rate == SAMPLE_RATE else _StreamResampler(input_rate, SAMPLE_RATE)
         self._frames = _Framer(FRAME)
         self._windows = _Framer(WINDOW)
+        self._far_rate = SAMPLE_RATE if far_rate is None else far_rate
+        self._far_framer = _Framer(self._far_rate // 100)
+        # the speaker's 10 ms frames, waiting for the microphone frames recorded with them: the
+        # resampler holds a few milliseconds of the microphone back, so a few of them wait
+        self._far_frames: deque[Pcm] = deque()
+        self._no_echo: Pcm = np.zeros(self._far_rate // 100, dtype=np.int16)
 
         def samples(seconds: float) -> int:
             return round(seconds * SAMPLE_RATE)
@@ -334,13 +374,17 @@ class ListenerEngine:
 
     # --- input ---------------------------------------------------------------------------------
 
-    def audio(self, block: Pcm) -> None:
-        """One block from the device, at its own rate."""
+    def audio(self, block: Pcm, far: Samples | None = None) -> None:
+        """One block from the device, at its own rate, with `far`: what the speaker played while it
+        was recorded, at the reference's rate (None: no reference)."""
         if self._failure is not None or (not self._heard and self._muted(block)):
             return
+        if far is not None:
+            self._far_frames.extend(self._far_framer.push((np.clip(far, -1.0, 1.0) * 32767).astype(np.int16)))
         samples = block if self._resampler is None else self._resampler.push(block)
         for frame in self._frames.push(samples):
-            clean = self._canceller.process(frame, *self._far())
+            far_frame = self._far_frames.popleft() if self._far_frames else self._no_echo
+            clean = self._canceller.process(frame, far_frame, self._far_rate)
             self._history.append(clean)
             for window in self._windows.push(clean):
                 self._vad_end += WINDOW
@@ -357,17 +401,6 @@ class ListenerEngine:
             return False
         self.fail(MIC_UNAVAILABLE)
         return True
-
-    def _far(self) -> tuple[Pcm, int]:
-        """The 10 ms the speaker played while this microphone frame was recorded. The speaker
-        writes ahead in blocks of its own; a backlog beyond MAX_FAR_BACKLOG_S (what it wrote before
-        the listener started, or clock drift) is dropped, or the reference would reach the echo
-        canceller after its echo, where it cannot cancel anything."""
-        if self._echo is None:
-            return _NO_ECHO, SAMPLE_RATE
-        self._echo.trim(round(self._echo.sample_rate * MAX_FAR_BACKLOG_S))
-        played = self._echo.read(self._echo.sample_rate // 100)
-        return (np.clip(played, -1.0, 1.0) * 32767).astype(np.int16), self._echo.sample_rate
 
     def _decide(self, speech: bool) -> None:
         start, end = self._vad_end - WINDOW, self._vad_end
@@ -421,6 +454,8 @@ class ListenerEngine:
         self._settle(None)
         self._abort_verification()  # the speaker must not stay paused: the capture has the floor
         recording = self._recording = _Recording(future, ordered_at=self._vad_end)
+        if self._on_barge_in is None:
+            return  # push-to-talk: what came before was the narration (see the class docstring)
         last_speech = self._last_speech
         if self._onset is not None and last_speech is not None and self._vad_end - last_speech < self._end_silence:
             self._record(recording, self._onset, last_speech)
@@ -496,6 +531,12 @@ class ListenerEngine:
 
 
 @dataclass(frozen=True, slots=True)
+class _Block:
+    near: Pcm  # the microphone's block, at its own rate
+    far: Samples | None  # what the speaker played meanwhile (None: no echo reference)
+
+
+@dataclass(frozen=True, slots=True)
 class _Begin:
     future: Capture
 
@@ -516,7 +557,7 @@ class _Close:
     pass
 
 
-type _Item = Pcm | _Begin | _End | _Failure | _Close
+type _Item = _Block | _Begin | _End | _Failure | _Close
 
 
 class Listener:
@@ -524,7 +565,14 @@ class Listener:
 
     open() and close() block (model loading, device I/O): call them off the event loop. Every
     other method may be called from the event loop: it only queues an order for the listener's
-    thread, which handles audio and orders in the order they came."""
+    thread, which handles audio and orders in the order they came.
+
+    A device that delivered blocks and then delivers none for `stall_s` while the listener is open
+    (and none during one more short wait) has stopped without telling: a stream left behind by a
+    device switch, a device gone to sleep. It fails as one that stopped by itself does, which
+    leaves voice input off for the rest of the run: `stall_s` is as long as the speaker's own limit,
+    so a shorter pause (a Bluetooth or CoreAudio hiccup) is waited out. Until its first block the
+    device may still be starting, so the watch begins there."""
 
     def __init__(
         self,
@@ -536,14 +584,19 @@ class Listener:
         timing: ListenerTiming | None = None,
         output_latency_s: float = 0.1,
         close_timeout_s: float = 2.0,
+        stall_s: float = 5.0,  # blocks come every 10 ms, but a hiccup can pause them for seconds
     ) -> None:
+        if not stall_s > 0:
+            raise ValueError("stall_s must be positive")
         self._device = device
         self._vad = vad
         self._canceller = canceller
         self._echo = echo
+        self._tap = None if echo is None else _EchoTap(echo)
         self._timing = timing if timing is not None else ListenerTiming()
         self._output_latency_s = output_latency_s
         self._close_timeout_s = close_timeout_s
+        self._stall_s = stall_s
         self._queue: queue.SimpleQueue[_Item] = queue.SimpleQueue()  # put() never blocks
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -586,7 +639,7 @@ class Listener:
                 input_rate=self._device.sample_rate,
                 vad=self._vad,
                 canceller=self._canceller,
-                echo=self._echo,
+                far_rate=None if self._echo is None else self._echo.sample_rate,
                 timing=self._timing,
                 on_barge_in=None if on_barge_in is None else _guarded(on_barge_in),
                 on_failure=self._failed,
@@ -652,7 +705,8 @@ class Listener:
 
     def _queue_block(self, block: Pcm) -> None:  # PortAudio's thread
         if self._accepting:
-            self._queue.put(block)
+            far = None if self._tap is None else self._tap.take(len(block), self._device.sample_rate)
+            self._queue.put(_Block(block, far))
 
     def _device_stopped(self) -> None:  # PortAudio's thread
         if self._accepting:
@@ -667,8 +721,18 @@ class Listener:
             _guarded(self._on_failure)(reason)
 
     def _run(self, engine: ListenerEngine) -> None:
+        heard_at: float | None = None  # when the last block came (monotonic), None before the first
+        doubted = False  # the last wait reached the stall limit with no block: one more to confirm it
         while True:
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=self._patience(heard_at, doubted=doubted))
+            except queue.Empty:
+                stalled = self._accepting and heard_at is not None and time.monotonic() - heard_at >= self._stall_s
+                if stalled and doubted:
+                    _log.warning("the microphone delivered no audio for %g s", self._stall_s)
+                    engine.fail(MIC_STOPPED)
+                doubted = stalled
+                continue
             try:
                 match item:
                     case _Close():
@@ -680,11 +744,22 @@ class Listener:
                         engine.finish(target, keep=keep)
                     case _Failure(reason):
                         engine.fail(reason)
-                    case _:
-                        engine.audio(item)
+                    case _Block(near, far):
+                        heard_at, doubted = time.monotonic(), False
+                        engine.audio(near, far)
             except Exception as exc:  # noqa: BLE001 - logged, and reported as a microphone failure
                 _log.exception("the listener failed")
                 engine.fail(f"Microphone error: {exc}")
+
+    def _patience(self, heard_at: float | None, *, doubted: bool) -> float | None:
+        """How long the listener's thread waits for its next item: what is left of `stall_s` since
+        the last block (or the confirming wait), or for ever before the first block and once no
+        block is expected (closed, or failed)."""
+        if heard_at is None or not self._accepting:
+            return None
+        if doubted:
+            return _STALL_RECHECK_S
+        return max(0.0, heard_at + self._stall_s - time.monotonic())
 
 
 def _guarded[T](callback: Callable[[T], None]) -> Callable[[T], None]:

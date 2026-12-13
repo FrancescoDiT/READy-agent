@@ -491,10 +491,13 @@ class TurnTimeoutTests(AgentTestCase):
         await self.release()
 
     async def test_a_timeout_error_that_is_not_the_live_deadline_is_dropped(self) -> None:
+        class LongState(PatientState):
+            timeout = 60.0  # the live deadline must not fire while the test runs, however slow
+
         class Entry(RestState):
             @on(Ask)
             async def _ask(self, msg: Ask) -> MachineState[Journal]:
-                return PatientState(self.machine, query=msg.query)
+                return LongState(self.machine, query=msg.query)
 
         agent = StateMachine(self.bus, Journal(), initial=Entry)
         await agent.start()

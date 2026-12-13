@@ -16,8 +16,10 @@ uv run ready-agent window        # in a window, one file at a time from "Open fi
 ```
 
 `python -m ready_agent` works as well as `ready-agent`. READy reads `.md`, `.markdown`, `.txt`,
-`.pdf`, `.docx`, `.html` and `.htm` files. On macOS, the terminal app that starts READy needs the
-microphone permission for voice questions; without it READy says so, and the keys still work.
+`.pdf`, `.docx`, `.html` and `.htm` files; text files in UTF-8, UTF-16 or Windows-1252 (Latin-1).
+A sentence longer than about 50 words is spoken in pieces, and resuming starts again at the piece
+you interrupted. On macOS, the terminal app that starts READy needs the microphone permission for
+voice questions; without it READy says so, and the keys still work.
 
 **Models.** `prefetch` downloads what is missing and verifies every file against its pinned
 SHA-256: the Kokoro voice (205 MB), Whisper `small.en` (486 MB) and the embedding model (67 MB, not
@@ -27,17 +29,18 @@ they start, with the same progress on the terminal: a one-time download, never o
 **`read`** exits with 0 when the book ends or you stop or quit, 1 on any failure (the files could
 not be prepared, READy could not start, for example with no usable speaker: READy does not run
 without one, or the reading failed), told in one line that points to the private log, 2 on a usage
-error, and 130 on Ctrl-C. If work is still in flight when you quit (a document being indexed, a
-model call), READy says `stopping: finishing the work in flight` and a further Ctrl-C ends it now. **`window`** returns to idle after the end or a stop
-and waits for the next file; closing the window quits. Both show the same three panels (the text
-being read, the answer, what READy understood) and a status line, and use the same keys:
+error, and 130 on Ctrl-C. If work is still in flight when you quit (a model call, or the batch
+of a document being indexed), READy says `stopping: finishing the work in flight`, and a further
+Ctrl-C ends it now. **`window`** returns to idle after the end or a stop and waits for the next
+file; closing the window quits. Both show the same three panels (the text being read, the answer,
+what READy understood) and a status line, and use the same keys:
 
 | Key | Action |
 |---|---|
 | Enter | continue reading (when asked "Shall I continue?") |
 | q | stop reading, back to idle |
 | Esc or Ctrl-D | quit |
-| Space | push-to-talk mode, while reading with the microphone on: start a question, or end it early (press once, no need to hold; the footer then reads "Done") |
+| Space | push-to-talk mode, while reading with the microphone on: start a question, or end it early (press once, no need to hold: holding it starts one question only, but let a second pass after releasing it before you press again; the footer then reads "Done") |
 
 **Settings** are environment variables, `READY_<FIELD>` for every field of
 `src/ready_agent/settings.py`; the main ones:
@@ -73,11 +76,17 @@ headphones), in both front-ends (`read`, `window`) and both capture modes:
    a second; a real question stops it and is answered.
 4. Hands-free on the built-in speakers: READy's own voice never interrupts it (let it read a few
    paragraphs in silence).
-5. "no" or "stop" ends the reading (back to idle in the window, exit 0 for `read`); q stops, Esc
+5. Answer "yes" and ask again right away, while the reading restarts: READy stops and listens to
+   the new question instead of losing it.
+6. "no" or "stop" ends the reading (back to idle in the window, exit 0 for `read`); q stops, Esc
    quits, Ctrl-C exits with 130.
-6. Turn the Bluetooth headphones off while READy speaks: it reports the error instead of hanging.
-7. With the microphone permission denied, the status line says voice input is off and the keys
-   still work.
+7. Turn the Bluetooth headphones off while READy speaks: it reports the error instead of hanging.
+8. With the microphone permission denied, the status line says voice input is off and the keys
+   still work. Unplugging a USB microphone while READy listens is reported after about 5 seconds
+   ("The microphone stopped"), and the keys still work.
+9. Push-to-talk with the longest "Delay until repeat" and a slow "Key repeat rate" (System
+   Settings, Keyboard): holding Space for a few seconds starts one question and does not end it;
+   tapping Space twice to end a question ends it once, and does not start another.
 
 ## The base_agent framework
 
@@ -143,7 +152,8 @@ a state calls `finish(code)`, every active worker returns, or one fails (the fai
 and the others are cancelled). In the last two cases the runtime finishes the machine itself, with
 exit code 0 or 1, so no state goes on ordering work. It then lets the work in flight finish within
 a shutdown timeout (cancelling what is left), calls `stop()` in reverse order, and returns the exit
-code. Cancelling `run()` shuts down the same way.
+code. Cancelling `run()` skips that wait, the way out of a shutdown that hangs: the active workers
+and the work in flight are cancelled at once, then the workers stop.
 
 ## Creating an agent on the framework
 

@@ -15,7 +15,7 @@ from typing import Final
 from ready_agent.session import CaptureMode
 from ready_agent.text.convert import SUPPORTED_EXTENSIONS
 from ready_agent.ui.panels import SPOKEN
-from ready_agent.ui.screen import Action, LiveText, Screen
+from ready_agent.ui.screen import CONFIRMING, Action, AnswerBox, LiveText, Screen
 from ready_agent.ui.window import FILE_TYPES, KEYS, Bridge, Sigints
 from tests.support import TIMEOUT
 
@@ -233,6 +233,32 @@ class RealWindowTests(unittest.TestCase):
         agent.join(TIMEOUT)
         self.assertFalse(self.hung)
         self.assertEqual(labels, ["Talk (Space)", "Done (Space)"])
+
+    def test_a_long_answer_is_shown_from_its_end_under_the_prompt_to_continue(self) -> None:
+        window = self.window
+        in_sight: dict[str, tuple[float, float]] = {}  # the part of the answer in view, by the frame's title
+        texts: list[str] = []
+        agent = AgentThread(window.run)
+        agent.start()
+        answer = " ".join(["The chapter says that retrieval grounds each answer in passages of the book."] * 16)
+        box = AnswerBox("What does the chapter say?", f"{answer} LAST.")
+        window.render(replace(reading(), state="ANSWERING", answer=box))
+
+        def look(then: Callable[[], None]) -> None:
+            in_sight[str(window._answer_frame.cget("text"))] = window._answer.yview()
+            texts.append(window._answer.get("1.0", "end-1c"))
+            then()
+
+        prompted = partial(window.render, replace(reading(), state=CONFIRMING, answer=replace(box, prompt="Go on?")))
+        window._root.after(200, partial(look, prompted))
+        window._root.after(400, partial(look, agent.stop))
+        window.mainloop()
+        agent.join(TIMEOUT)
+        self.assertFalse(self.hung)
+        self.assertEqual(set(in_sight), {"Answer", "Answer  ·  Go on?"})  # on the frame, never scrolled away
+        self.assertEqual(in_sight["Answer"][1], 1.0)  # the end of the answer in sight, while it is spoken
+        self.assertEqual(in_sight["Answer  ·  Go on?"], in_sight["Answer"])  # the prompt alone scrolls nothing
+        self.assertTrue(all(text.endswith("LAST.") for text in texts))
 
     def test_closing_the_window_reports_quit_and_later_calls_are_harmless(self) -> None:
         root = self.window._root

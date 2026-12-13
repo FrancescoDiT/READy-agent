@@ -4,8 +4,9 @@ lifecycle."""
 import asyncio
 import signal
 import threading
+import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from base_agent.bus import Outbox
@@ -13,8 +14,14 @@ from ready_agent.messages import BargeInDetected, ContinueRequested, DocumentSub
 from ready_agent.session import CaptureMode
 from ready_agent.ui.frontend import Controls
 from ready_agent.ui.screen import Action, Screen
-from ready_agent.workers.act.ui_input import FrontEndClosedError, UiInputWorker
-from tests.support import BusTestCase, until
+from ready_agent.workers.act.ui_input import (
+    TALK_REPEAT_S,
+    TALK_SETTLE_S,
+    TALK_SETTLE_WINDOW_S,
+    FrontEndClosedError,
+    UiInputWorker,
+)
+from tests.support import TIMEOUT, BusTestCase, until
 
 
 class FakeFrontEnd:
@@ -62,9 +69,22 @@ class UiInputWorkerTests(BusTestCase):
         files: tuple[Path, ...] = (),
         handle_sigint: bool = False,
         on_closed: Callable[[], None] | None = None,
+        talk_times: Sequence[float] = (),
+        settle_s: float = TALK_SETTLE_S,
+        repeat_s: float = TALK_REPEAT_S,
+        window_s: float = TALK_SETTLE_WINDOW_S,
     ) -> Controls:
+        clock = iter(talk_times).__next__  # one reading per TALK
         self.worker = UiInputWorker(
-            self.frontend, capture_mode=mode, files=files, handle_sigint=handle_sigint, on_closed=on_closed
+            self.frontend,
+            capture_mode=mode,
+            files=files,
+            handle_sigint=handle_sigint,
+            on_closed=on_closed,
+            talk_repeat_s=repeat_s,
+            talk_settle_window_s=window_s,
+            talk_settle_s=settle_s,
+            clock=clock if talk_times else time.monotonic,
         )
         await self.worker.start()
         self.addAsyncCleanup(self.worker.stop)
@@ -98,8 +118,151 @@ class UiInputWorkerTests(BusTestCase):
             await until(lambda count=count: len(self.requests()) == count)
         self.assertEqual(self.requests(), expected)
 
+    async def talks(self, controls: Controls, count: int) -> int:
+        """Press Space `count` times; how many barge-ins they made."""
+        for _ in range(count):
+            controls.act(Action.TALK)
+        controls.act(Action.CONTINUE)  # after them all
+        await until(lambda: self.of(ContinueRequested))
+        await self.settle()
+        return len(self.of(BargeInDetected))
+
+    async def test_a_held_talk_key_acts_once_until_it_is_pressed_anew(self) -> None:
+        held = [0.0] + [0.5 + 0.05 * repeat for repeat in range(21)]  # repeats from 0.5 s to 1.5 s
+        controls = await self.start(talk_times=[*held, 2.4])  # released, then pressed again
+        with self.assertLogs("ready_agent.workers.act.ui_input", "DEBUG") as logs:
+            self.assertEqual(await self.talks(controls, len(held) + 1), 2)
+        self.assertEqual(len(logs.records), 21)
+        self.assertIn("dropped as a repeat", logs.output[0])
+
+    async def test_a_quick_second_press_is_the_same_press(self) -> None:
+        controls = await self.start(talk_times=[10.0, 10.3])
+        self.assertEqual(await self.talks(controls, 2), 1)
+
+    async def test_a_held_key_with_a_long_repeat_delay_keeps_the_question(self) -> None:
+        held = [0.0] + [1.0 + 0.09 * repeat for repeat in range(23)]  # the first repeat 1 s later, then every 90 ms
+        controls = await self.start(talk_times=held)
+        with self.assertLogs("ready_agent.workers.act.ui_input", "DEBUG") as logs:
+            self.assertEqual(await self.talks(controls, len(held)), 1)
+        self.assertIn("all dropped as repeats", logs.output[0])
+
+    async def test_repeats_that_come_late_in_the_waits_still_end_them(self) -> None:
+        controls = await self.start(talk_times=[0.0, 1.0, 1.09, 1.18], settle_s=TIMEOUT)
+        controls.act(Action.TALK)
+        await until(lambda: self.of(BargeInDetected))
+        controls.act(Action.TALK)  # the first repeat, alone: it waits
+        await asyncio.sleep(0.1)  # nothing else meanwhile
+        controls.act(Action.TALK)  # the next repeat: it waits for one more
+        await asyncio.sleep(0.1)
+        self.assertEqual(await self.talks(controls, 1), 1)  # and one more: all are dropped
+
+    async def test_a_talk_queued_when_the_wait_ends_still_counts(self) -> None:
+        controls = await self.start(talk_times=[0.0, 1.0, 1.09, 1.18], settle_s=0.0)  # the wait ends at once
+        controls.act(Action.TALK)
+        await until(lambda: self.of(BargeInDetected))
+        self.assertEqual(await self.talks(controls, 3), 1)  # each repeat queued before its wait ended
+
+    async def done_tapped_twice(self, second_tap: float) -> int:
+        """Talk, then Done tapped twice, `second_tap` seconds apart: how many barge-ins they made."""
+        controls = await self.start(talk_times=[0.0, 1.0, 1.0 + second_tap])
+        controls.act(Action.TALK)
+        await until(lambda: self.of(BargeInDetected))
+        controls.act(Action.TALK)  # Done
+        await asyncio.sleep(second_tap)
+        controls.act(Action.TALK)  # the second tap: too soon after the first to be a press of its own
+        await until(lambda: len(self.of(BargeInDetected)) == 2)
+        return await self.talks(controls, 0)  # Continue, handled after the second tap
+
+    async def test_a_done_tapped_twice_within_its_wait_acts_once(self) -> None:
+        self.assertEqual(await self.done_tapped_twice(0.05), 2)
+
+    async def test_a_done_tapped_twice_after_its_wait_acts_once(self) -> None:
+        self.assertEqual(await self.done_tapped_twice(2 * TALK_SETTLE_S), 2)
+
+    async def press_in_real_time(self, offsets: Sequence[float]) -> int:
+        """Press Space at these offsets (in seconds, from now) on a worker with the real clock, the
+        real settle wait and a short repeat window: how many barge-ins they made."""
+        controls = await self.start(repeat_s=0.3, window_s=1.0)
+        loop = asyncio.get_running_loop()
+        for offset in offsets:
+            loop.call_later(offset, controls.act, Action.TALK)
+        await asyncio.sleep(offsets[-1] + 0.05)
+        return await self.talks(controls, 0)  # Continue, handled after every TALK
+
+    async def test_a_held_key_keeps_the_question_at_the_usual_repeat_rate_in_real_time(self) -> None:
+        self.assertEqual(await self.press_in_real_time([0.0] + [0.4 + 0.083 * k for k in range(5)]), 1)
+
+    async def test_a_held_key_keeps_the_question_at_a_slow_repeat_rate_in_real_time(self) -> None:
+        self.assertEqual(await self.press_in_real_time([0.0] + [0.4 + 0.18 * k for k in range(5)]), 1)
+
+    async def test_a_done_held_a_moment_acts_once_in_real_time(self) -> None:
+        held = [0.5, 0.725] + [0.725 + 0.03 * k for k in range(1, 5)]  # its first repeat after 225 ms, then fast
+        self.assertEqual(await self.press_in_real_time([0.0, *held]), 2)
+
+    async def test_a_held_key_keeps_the_question_while_the_loop_is_busy_in_real_time(self) -> None:
+        """The loop stalls through a wait: the repeats that came meanwhile count, though the wait
+        ended before the loop could take them, and they come out together, not as a press."""
+        controls = await self.start(repeat_s=0.3, window_s=1.0)
+        loop = asyncio.get_running_loop()
+
+        def stall() -> None:
+            for _ in range(2):  # two repeats, from another thread, while the loop is busy
+                threading.Thread(target=controls.act, args=(Action.TALK,)).start()
+            time.sleep(2 * TALK_SETTLE_S)
+
+        loop.call_later(0.0, controls.act, Action.TALK)  # start the question
+        loop.call_later(0.5, controls.act, Action.TALK)  # the first repeat: it waits
+        loop.call_later(0.5 + TALK_SETTLE_S / 5, stall)
+        await asyncio.sleep(0.5 + 3 * TALK_SETTLE_S)
+        self.assertEqual(await self.talks(controls, 0), 1)
+
+    async def test_a_done_tapped_twice_quickly_acts_once_in_real_time(self) -> None:
+        self.assertEqual(await self.press_in_real_time([0.0, 0.5, 0.56]), 2)
+
+    async def test_a_done_tapped_twice_slowly_acts_once_in_real_time(self) -> None:
+        self.assertEqual(await self.press_in_real_time([0.0, 0.5, 0.65]), 2)
+
+    async def talk_then_done(self, gap: float, *, settle_s: float = TALK_SETTLE_S) -> float:
+        """Talk, then Done `gap` seconds later (by the worker's clock): how long Done took to act."""
+        controls = await self.start(talk_times=[10.0, 10.0 + gap], settle_s=settle_s)
+        controls.act(Action.TALK)
+        await until(lambda: self.of(BargeInDetected))
+        loop = asyncio.get_running_loop()
+        pressed = loop.time()
+        controls.act(Action.TALK)
+        await until(lambda: len(self.of(BargeInDetected)) == 2)
+        return loop.time() - pressed
+
+    async def test_a_deliberate_done_soon_after_talk_acts_when_no_repeat_follows(self) -> None:
+        self.assertGreaterEqual(await self.talk_then_done(1.5), TALK_SETTLE_S)
+
+    async def test_a_done_long_after_talk_acts_at_once(self) -> None:
+        self.assertLess(await self.talk_then_done(3.0, settle_s=10 * TIMEOUT), TIMEOUT)  # it did not wait
+
+    async def test_a_key_pressed_while_a_talk_waits_is_handled_after_it_in_order(self) -> None:
+        controls = await self.start(talk_times=[10.0, 11.5])
+        controls.act(Action.TALK)
+        await until(lambda: self.of(BargeInDetected))
+        controls.act(Action.TALK)  # Done: it waits
+        controls.act(Action.STOP)  # as urgent as a barge-in on the bus, which keeps their order
+        await until(lambda: self.of(StopRequested))
+        self.assertEqual(
+            self.requests(), [("BargeInDetected", None), ("BargeInDetected", None), ("StopRequested", None)]
+        )
+
+    async def test_a_key_pressed_while_a_repeat_waits_is_not_lost(self) -> None:
+        controls = await self.start(talk_times=[0.0, 1.0, 1.09, 1.18])
+        controls.act(Action.TALK)
+        await until(lambda: self.of(BargeInDetected))
+        for action in (Action.TALK, Action.STOP, Action.TALK, Action.TALK):  # Stop between repeats
+            controls.act(action)
+        await until(lambda: self.of(StopRequested))
+        await self.settle()
+        self.assertEqual(self.requests(), [("BargeInDetected", None), ("StopRequested", None)])
+
     async def test_talk_is_ignored_in_hands_free_mode(self) -> None:
-        controls = await self.start(CaptureMode.HANDS_FREE)
+        controls = await self.start(CaptureMode.HANDS_FREE, settle_s=10 * TIMEOUT)  # and makes nothing wait
+        controls.act(Action.TALK)
         controls.act(Action.TALK)
         controls.act(Action.CONTINUE)
         await until(lambda: self.of(ContinueRequested))

@@ -7,7 +7,7 @@ from ready_agent.rag.chunking import SentenceWindowChunker
 from ready_agent.rag.contracts import SentenceSpanChunk
 from ready_agent.rag.index import book_documents
 from ready_agent.text.book import Book, Document, Sentence, SentenceKind
-from ready_agent.text.speech import build_book
+from ready_agent.text.speech import MAX_SENTENCE_WORDS, build_book
 
 
 def sentence_of(n: int, words: int) -> str:
@@ -48,9 +48,19 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(spans(chunks), [(0, 2), (2, 4), (4, 5)])
 
     def test_a_sentence_longer_than_a_window_is_a_window_of_its_own(self) -> None:
-        text = f"{sentence_of(0, 5)} {sentence_of(1, 80)} {sentence_of(2, 5)}"
+        text = f"{sentence_of(0, 5)} {sentence_of(1, 45)} {sentence_of(2, 5)}"
         chunks = SentenceWindowChunker(window_words=40, overlap_words=10).chunk(documents(text))
         self.assertEqual(spans(chunks), [(0, 0), (1, 1), (2, 2)])
+
+    def test_the_pieces_of_a_long_sentence_are_chunked_as_sentences(self) -> None:
+        long = sentence_of(1, 300)  # spoken in pieces of at most MAX_SENTENCE_WORDS
+        (document,) = documents(f"{sentence_of(0, 5)} {long} {sentence_of(2, 5)}")
+        chunks = SentenceWindowChunker().chunk(document)
+        self.assertEqual(spans(chunks), [(0, 4), (4, 7)])  # whole pieces, overlapping as sentences do
+        pieces = document["sentences"][1:7]
+        self.assertTrue(all(len(piece.text.split()) <= MAX_SENTENCE_WORDS for piece in pieces))
+        self.assertEqual(" ".join(piece.text for piece in pieces), long)
+        self.assertIn(" ".join(piece.text for piece in pieces[:4]), chunks[0].text)
 
     def test_windows_never_cross_a_heading_or_a_document(self) -> None:
         chunks = SentenceWindowChunker().chunk(documents("# A\n\nOne.\n\n# B\n\nTwo.\n\n- Three.", "Four."))

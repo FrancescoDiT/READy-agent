@@ -13,8 +13,8 @@ import stat
 import tempfile
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Generator, Mapping
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Final, Protocol
@@ -207,7 +207,8 @@ def ensure_file(directory: Path, file: ModelFile, url: str, *, fetch: Fetch, pro
     if path.exists():
         verify(path, file)
     else:
-        directory.mkdir(parents=True, exist_ok=True)
+        with _saving(file, directory):
+            directory.mkdir(parents=True, exist_ok=True)
         _download(url, path, file, fetch, progress)
     return path
 
@@ -229,35 +230,64 @@ def _download(url: str, path: Path, file: ModelFile, fetch: Fetch, progress: Pro
     """Stream `url` into a temporary file next to `path`, hashing as it goes, and move it into
     place only if it matches: `path` never holds a partial or unverified file."""
     logger.info("Downloading %s (%d MB)", file.name, file.size // 1_000_000)
-    descriptor, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{file.name}.", suffix=".part")
+    with _saving(file, path.parent):
+        descriptor, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{file.name}.", suffix=".part")
     temp = Path(temp_name)
     moved = False
     try:
         digest = hashlib.sha256()
         received = 0
-        with os.fdopen(descriptor, "wb") as sink, fetch(url) as source:
-            while chunk := source.read(_CHUNK):
+        with os.fdopen(descriptor, "wb") as sink, closing(_received(file, url, fetch)) as chunks:
+            for chunk in chunks:
                 received += len(chunk)
                 if received > file.size:
                     raise ModelFileError(f"The download of {file.name} is larger than expected: refused.")
                 digest.update(chunk)
-                sink.write(chunk)
+                with _saving(file, path.parent):
+                    sink.write(chunk)
                 if progress is not None:
-                    progress(file.name, received, file.size)
-            sink.flush()
-            os.fsync(sink.fileno())
+                    progress(file.name, received, file.size)  # its own failure is raised as it is
+            with _saving(file, path.parent):
+                sink.flush()
+                os.fsync(sink.fileno())
+                sink.close()  # where a file system that defers its writes reports them
         if received != file.size or digest.hexdigest() != file.sha256:
             raise ModelFileError(f"The download of {file.name} does not match its pinned SHA-256: refused.")
-        temp.replace(path)  # atomic within one directory
+        with _saving(file, path.parent):
+            temp.replace(path)  # atomic within one directory
         moved = True
-    except (OSError, http.client.HTTPException) as error:
-        raise ModelFileError(
-            f"Could not download {file.name} ({error}). Check the internet connection and try again."
-        ) from error
     finally:
         if not moved:
             temp.unlink(missing_ok=True)
     logger.info("Downloaded %s", file.name)
+
+
+def _received(file: ModelFile, url: str, fetch: Fetch) -> Generator[bytes]:
+    """The body of `url`, chunk by chunk. Only a failure of the connection or of the response
+    (unreachable, reset, timed out, cut short) is the network's: what the caller does with a chunk
+    runs outside this generator, so its own failure (saving it, showing progress) is never blamed
+    on the network."""
+    try:
+        with fetch(url) as source:
+            while chunk := source.read(_CHUNK):
+                yield chunk
+    except (OSError, http.client.HTTPException) as error:
+        raise ModelFileError(
+            f"Could not download {file.name} ({error}). Check the internet connection and try again."
+        ) from error
+
+
+@contextmanager
+def _saving(file: ModelFile, directory: Path) -> Generator[None]:
+    """Tell a local I/O error while saving `file` (a full disk or quota, a read-only or unwritable
+    cache) for what it is, with the advice that fits it: the network is not to blame."""
+    try:
+        yield
+    except OSError as error:
+        raise ModelFileError(
+            f"Could not save {file.name} in {directory} ({error}). "
+            "Free some space there, or set READY_CACHE_DIR to a writable directory with room."
+        ) from error
 
 
 class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):

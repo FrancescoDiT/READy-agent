@@ -14,6 +14,7 @@ from ready_agent.messages import (
     NotifyErrorCmd,
     PromptSpoken,
     ShowContinuePromptCmd,
+    ShowListeningUI,
     ShowTranscriptCmd,
     SpeakPromptCmd,
     StopCaptureCmd,
@@ -69,7 +70,8 @@ class ConfirmingState(ActiveState):
         if self._capturing:  # a stuck capture: end it before the next one
             await self.send(StopCaptureCmd(request_id=self.request_id))
         self._capturing = True
-        await self.send(CaptureUtteranceCmd(request_id=self.request_id))
+        # the screen says READy listens (Space then ends the reply), the answer and prompt still shown
+        await self.send(ShowListeningUI(), CaptureUtteranceCmd(request_id=self.request_id))
 
     @on(PromptSpoken)
     async def _prompted(self, msg: PromptSpoken) -> None:

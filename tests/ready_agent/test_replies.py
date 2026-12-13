@@ -25,6 +25,43 @@ class HasWordsTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertTrue(has_words(text))
 
+    def test_sounds_noted_in_brackets_are_no_words(self) -> None:
+        for text in ("[BLANK_AUDIO]", "(music)", "*laughs*", " [Music] (applause) ", "*coughs* [BLANK_AUDIO]."):
+            with self.subTest(text=text):
+                self.assertFalse(has_words(text))
+
+    def test_a_phrase_whisper_makes_up_from_noise_is_no_words_on_its_own(self) -> None:
+        for text in (
+            "Thanks for watching!",
+            " thank you for watching.",
+            "Thanks for watching, and see you next time!",
+            "Please subscribe.",
+            "Subscribe to my channel!",
+            "You",
+            "you.",
+            "[Music] Thanks for watching!",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(has_words(text))
+
+    def test_with_other_words_around_them_those_phrases_were_said(self) -> None:
+        for text in (
+            "Thanks for watching, but what is RAG?",
+            "Thank you",
+            "Thank you. What is RAG?",
+            "Can you repeat that?",
+            "Did you say subscribe?",
+            "(laughs) What is RAG?",
+            "you two",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(has_words(text))
+
+    def test_what_whisper_also_makes_up_is_kept_when_it_can_be_a_real_reply(self) -> None:
+        for text in ("Thank you.", "Bye.", "I'm sorry."):
+            with self.subTest(text=text):
+                self.assertTrue(has_words(text))
+
 
 class ReplyTests(unittest.TestCase):
     def test_short_replies(self) -> None:
@@ -49,6 +86,20 @@ class ReplyTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(understand_reply(text), Understood.QUESTION)
 
+    def test_sounds_noted_around_a_reply_are_not_words_of_it(self) -> None:
+        cases = {
+            "Yes (laughs)": Understood.YES,
+            "(laughs) yes": Understood.YES,
+            "[BLANK_AUDIO] Go on.": Understood.YES,
+            "*sighs* No, thank you.": Understood.NO,
+            "Stop! (coughs)": Understood.STOP,
+            "Yes (laughs), but what is RAG?": Understood.QUESTION,
+            "(laughs)": Understood.QUESTION,  # nothing said: has_words drops it before
+        }
+        for text, understood in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(understand_reply(text), understood)
+
 
 class QuestionTests(unittest.TestCase):
     def test_only_a_bare_stop_ends_the_reading(self) -> None:
@@ -56,6 +107,11 @@ class QuestionTests(unittest.TestCase):
         for text in ("yes", "no", "stop reading", "why did they stop?"):
             with self.subTest(text=text):
                 self.assertEqual(understand_question(text), Understood.QUESTION)
+
+    def test_sounds_noted_around_a_stop_are_not_words_of_it(self) -> None:
+        for text in ("Stop (laughs)", "[BLANK_AUDIO] stop.", "*coughs* Stop!"):
+            with self.subTest(text=text):
+                self.assertEqual(understand_question(text), Understood.STOP)
 
 
 if __name__ == "__main__":

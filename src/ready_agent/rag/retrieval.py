@@ -24,6 +24,10 @@ RRF_K: Final = 60  # the constant of reciprocal rank fusion: damps the weight of
 DEPTH: Final = 20  # how many results of each ranking are fused
 BM25_K1: Final = 1.5  # how fast repeating a word stops adding to a chunk's score
 BM25_B: Final = 0.75  # how much a long chunk is penalised for its length
+# chunks embedded at a time: 16 full chunks take about 0.3 s on a laptop's CPU (32 take twice as
+# long, for no more chunks per second), so an index no longer wanted stops that soon; a whole book
+# takes minutes
+EMBED_BATCH: Final = 16
 _WORD: Final = re.compile(r"\w+")
 
 type Vectors = npt.NDArray[np.float32]
@@ -40,6 +44,16 @@ class Embedder(Protocol):
 
 class EmbeddingModelError(RuntimeError):
     """The embedding model cannot be loaded. The message is shown to the user."""
+
+
+class IndexingAbandoned(Exception):
+    """An index was left unfinished: it is no longer wanted (a newer book, or READy is stopping)."""
+
+
+def raise_if_abandoned(cancelled: threading.Event | None) -> None:
+    """Raise IndexingAbandoned once `cancelled` is set."""
+    if cancelled is not None and cancelled.is_set():
+        raise IndexingAbandoned("the index is no longer wanted")
 
 
 class FastEmbedEmbedder:
@@ -151,15 +165,25 @@ class BM25Retriever(RetrieverStrategy):
 class HybridRRFRetriever(RetrieverStrategy):
     """BM25 and cosine similarity of embeddings, fused by reciprocal rank fusion: each chunk scores
     the sum of 1 / (rrf_k + rank) over the top `depth` of both rankings. The chunks are embedded
-    once, when the retriever is made."""
+    once, when the retriever is made, EMBED_BATCH at a time: setting `cancelled` stops that
+    between two batches, and the retriever is not made (IndexingAbandoned)."""
 
-    def __init__(self, chunks: list[Chunk], embedder: Embedder, *, rrf_k: int = RRF_K, depth: int = DEPTH) -> None:
+    def __init__(
+        self,
+        chunks: list[Chunk],
+        embedder: Embedder,
+        *,
+        rrf_k: int = RRF_K,
+        depth: int = DEPTH,
+        cancelled: threading.Event | None = None,
+    ) -> None:
         super().__init__(chunks)
         if rrf_k < 1 or depth < 1:
             raise ValueError("rrf_k and depth must be positive")
         self._embedder = embedder
         self.rrf_k = rrf_k
         self.depth = depth
+        self._cancelled = cancelled  # only while the chunks are embedded, never for a query
         self._lexical = BM25Retriever(chunks)
         self._matrix: Vectors | None = None
         self._fit()
@@ -172,7 +196,14 @@ class HybridRRFRetriever(RetrieverStrategy):
         """The unit-length embeddings of the chunks, one row each, computed once."""
         if self._matrix is None:
             texts = [chunk.text for chunk in self.chunks]
-            self._matrix = _unit_rows(self._embedder.embed(texts), rows=len(texts)) if texts else _no_vectors()
+            batches: list[Vectors] = []
+            for start in range(0, len(texts), EMBED_BATCH):
+                raise_if_abandoned(self._cancelled)
+                batch = texts[start : start + EMBED_BATCH]
+                batches.append(_unit_rows(self._embedder.embed(batch), rows=len(batch)))
+            if len({vectors.shape[1] for vectors in batches}) > 1:
+                raise ValueError("the embedder returned vectors of different sizes")
+            self._matrix = np.concatenate(batches) if batches else _no_vectors()
         return self._matrix
 
     def dense_ranked(self, query: str) -> list[int]:
