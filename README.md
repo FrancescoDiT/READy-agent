@@ -5,6 +5,80 @@ answers your question from the documents, asks "Shall I continue?", and resumes 
 interrupted. It is built on `base_agent`, a small framework for event-driven agents kept in the
 same repository (its template is the `upstream` remote, base-agent).
 
+## Using READy
+
+```bash
+uv sync                          # Python 3.14: READy and the ready-agent command, in .venv
+export OPENAI_API_KEY=sk-...     # read and window need it (the answers); prefetch does not
+uv run ready-agent prefetch      # once: download and verify the models (about 760 MB)
+uv run ready-agent read notes.md chapter.pdf   # in the terminal, every file as one book
+uv run ready-agent window        # in a window, one file at a time from "Open file…"
+```
+
+`python -m ready_agent` works as well as `ready-agent`. READy reads `.md`, `.markdown`, `.txt`,
+`.pdf`, `.docx`, `.html` and `.htm` files. On macOS, the terminal app that starts READy needs the
+microphone permission for voice questions; without it READy says so, and the keys still work.
+
+**Models.** `prefetch` downloads what is missing and verifies every file against its pinned
+SHA-256: the Kokoro voice (205 MB), Whisper `small.en` (486 MB) and the embedding model (67 MB, not
+with `READY_RETRIEVER=bm25`). If you skip it, `read` and `window` download what is missing before
+they start, with the same progress on the terminal: a one-time download, never one behind the UI.
+
+**`read`** exits with 0 when the book ends or you stop or quit, 1 on any failure (the files could
+not be prepared, READy could not start, for example with no usable speaker: READy does not run
+without one, or the reading failed), told in one line that points to the private log, 2 on a usage
+error, and 130 on Ctrl-C. If work is still in flight when you quit (a document being indexed, a
+model call), READy says `stopping: finishing the work in flight` and a further Ctrl-C ends it now. **`window`** returns to idle after the end or a stop
+and waits for the next file; closing the window quits. Both show the same three panels (the text
+being read, the answer, what READy understood) and a status line, and use the same keys:
+
+| Key | Action |
+|---|---|
+| Enter | continue reading (when asked "Shall I continue?") |
+| q | stop reading, back to idle |
+| Esc or Ctrl-D | quit |
+| Space | push-to-talk mode, while reading with the microphone on: start a question, or end it early (press once, no need to hold; the footer then reads "Done") |
+
+**Settings** are environment variables, `READY_<FIELD>` for every field of
+`src/ready_agent/settings.py`; the main ones:
+
+| Variable | Default | |
+|---|---|---|
+| `READY_CAPTURE_MODE` | `push_to_talk` | `hands_free`: speaking over READy interrupts it (with echo cancellation) |
+| `READY_MODEL` | `gpt-4o-mini` | the OpenAI model that answers (`OPENAI_BASE_URL` for another server) |
+| `READY_VOICE`, `READY_SPEED` | `af_heart`, `1.0` | the Kokoro voice, and its speed (0.5 to 2.0) |
+| `READY_TTS_MODEL` | `fp16` | `int8`: a smaller, faster Kokoro |
+| `READY_OUTPUT_DEVICE`, `READY_INPUT_DEVICE` | system default | a device index or part of its name |
+| `READY_RETRIEVER` | `hybrid_rrf` | `bm25`: keyword search only, no embedding model |
+| `READY_VAD_THRESHOLD`, `READY_BARGE_IN_VERIFY_S` | `0.5`, `0.4` | how readily speech interrupts |
+| `READY_CACHE_DIR` | `$XDG_CACHE_HOME/ready-agent` or `~/.cache/ready-agent` | models and the log |
+
+**The private log** of the latest run is `<cache dir>/logs/ready-agent.log` (the directory 0700,
+the file 0600; each run starts it afresh). It holds the state transitions, what READy heard and how
+it understood it, the questions and answers, each model call's tokens and cost, and every error,
+never the API key. When a run fails, the command line says why and points to it.
+
+### Checking barge-in by hand
+
+Real audio is not in the default tests (`READY_AUDIO_TESTS=1` runs the opt-in ones). Before a
+release, read a short document with each output (built-in speakers, wired headphones, Bluetooth
+headphones), in both front-ends (`read`, `window`) and both capture modes:
+
+1. The highlighted sentence is the one being spoken, and the sentences follow each other without
+   a long pause.
+2. Push-to-talk: Space during a sentence stops the reading at once; ask a question, then pause
+   (or press Space again). The transcript appears under "What I understood", the answer is spoken,
+   then "Shall I continue?": "yes" (or Enter) resumes at the interrupted sentence.
+3. Hands-free: speak over the reading; it pauses at once. A cough or a tap resumes it within half
+   a second; a real question stops it and is answered.
+4. Hands-free on the built-in speakers: READy's own voice never interrupts it (let it read a few
+   paragraphs in silence).
+5. "no" or "stop" ends the reading (back to idle in the window, exit 0 for `read`); q stops, Esc
+   quits, Ctrl-C exits with 130.
+6. Turn the Bluetooth headphones off while READy speaks: it reports the error instead of hanging.
+7. With the microphone permission denied, the status line says voice input is off and the keys
+   still work.
+
 ## The base_agent framework
 
 ```
@@ -49,7 +123,8 @@ declares what it reacts to with `@on(MessageType)` and returns the next state (o
   `self.machine.rearm()` restarts the timer of a turn that is making progress;
 - every state reads the agent's **session context** as `self.context`: one object for the whole
   run, which survives every transition and fall-back;
-- `self.machine.finish(exit_code)` ends the run (the Final pseudostate).
+- `self.machine.finish(exit_code)` ends the run (the Final pseudostate): from then on the machine
+  handles no message, so the work already in flight completes and nothing new is ordered.
 
 **Workers** (`workers/`) never hold the bus. They receive an `Outbox` that can publish only the
 kinds their contract allows:
@@ -65,10 +140,10 @@ kinds their contract allows:
 **AgentRuntime** (`runtime.py`) wires the workers to the bus and starts the bus. It calls every
 worker's `start()` (reactive workers first), starts the machine and runs the active workers until
 a state calls `finish(code)`, every active worker returns, or one fails (the failure is reported
-and the others are cancelled). It then lets the work in flight finish within a shutdown timeout
-(cancelling what is left), calls `stop()` in reverse order, and returns the exit code; a
-`finish(code)` reached while the work in flight finishes still sets it. Cancelling `run()` shuts
-down the same way.
+and the others are cancelled). In the last two cases the runtime finishes the machine itself, with
+exit code 0 or 1, so no state goes on ordering work. It then lets the work in flight finish within
+a shutdown timeout (cancelling what is left), calls `stop()` in reverse order, and returns the exit
+code. Cancelling `run()` shuts down the same way.
 
 ## Creating an agent on the framework
 

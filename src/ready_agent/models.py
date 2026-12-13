@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import logging
 import os
+import stat
 import tempfile
 import urllib.error
 import urllib.request
@@ -109,10 +110,8 @@ def ensure_kokoro(
 ) -> tuple[Path, Path]:
     """(model path, voices path) of the Kokoro `variant` ("fp16" or "int8"), under cache_dir/kokoro.
     A file that is missing is downloaded; one that is present is verified every time."""
-    model = KOKORO_MODELS.get(variant)
-    if model is None:
-        raise ValueError(f"unknown Kokoro variant {variant!r}: choose one of {', '.join(KOKORO_MODELS)}")
-    directory = cache_dir / "kokoro"
+    model = _kokoro_model(variant)
+    directory = _kokoro_dir(cache_dir)
     get = fetch_https if fetch is None else fetch
     return (
         ensure_file(directory, model, KOKORO_RELEASE_URL + model.name, fetch=get, progress=progress),
@@ -123,7 +122,7 @@ def ensure_kokoro(
 def ensure_whisper(cache_dir: Path, name: str, *, fetch: Fetch | None = None, progress: Progress | None = None) -> Path:
     """The directory of the Whisper model `name`, under cache_dir/whisper, every file verified."""
     return ensure_snapshot(
-        cache_dir / "whisper" / name, _pinned("Whisper model", WHISPER_MODELS, name), fetch, progress
+        _whisper_dir(cache_dir, name), _pinned("Whisper model", WHISPER_MODELS, name), fetch, progress
     )
 
 
@@ -131,8 +130,9 @@ def ensure_embedding_model(
     cache_dir: Path, name: str, *, fetch: Fetch | None = None, progress: Progress | None = None
 ) -> Path:
     """The directory of the embedding model `name`, under cache_dir/embeddings, every file verified."""
-    directory = cache_dir / "embeddings" / name.replace("/", "--")
-    return ensure_snapshot(directory, _pinned("embedding model", EMBEDDING_MODELS, name), fetch, progress)
+    return ensure_snapshot(
+        _embedding_dir(cache_dir, name), _pinned("embedding model", EMBEDDING_MODELS, name), fetch, progress
+    )
 
 
 def ensure_snapshot(
@@ -144,6 +144,54 @@ def ensure_snapshot(
         url = HUGGING_FACE_URL.format(repo=snapshot.repo, revision=snapshot.revision, name=file.name)
         ensure_file(directory, file, url, fetch=get, progress=progress)
     return directory
+
+
+def has_kokoro(cache_dir: Path, variant: str) -> bool:
+    """Whether the files of the Kokoro `variant` are in the cache (a cheap check: see is_present)."""
+    directory = _kokoro_dir(cache_dir)
+    return all(is_present(directory, file) for file in (_kokoro_model(variant), KOKORO_VOICES))
+
+
+def has_whisper(cache_dir: Path, name: str) -> bool:
+    """Whether the files of the Whisper model `name` are in the cache (see is_present)."""
+    snapshot = _pinned("Whisper model", WHISPER_MODELS, name)
+    return all(is_present(_whisper_dir(cache_dir, name), file) for file in snapshot.files)
+
+
+def has_embedding_model(cache_dir: Path, name: str) -> bool:
+    """Whether the files of the embedding model `name` are in the cache (see is_present)."""
+    snapshot = _pinned("embedding model", EMBEDDING_MODELS, name)
+    return all(is_present(_embedding_dir(cache_dir, name), file) for file in snapshot.files)
+
+
+def is_present(directory: Path, file: ModelFile) -> bool:
+    """Whether `file` is in `directory` with its pinned size. It reads no content, so it can tell
+    before READy starts whether a download is due; ensure_*() still verifies the SHA-256 before
+    every use."""
+    try:
+        status = (directory / file.name).stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(status.st_mode) and status.st_size == file.size
+
+
+def _kokoro_model(variant: str) -> ModelFile:
+    model = KOKORO_MODELS.get(variant)
+    if model is None:
+        raise ValueError(f"unknown Kokoro variant {variant!r}: choose one of {', '.join(KOKORO_MODELS)}")
+    return model
+
+
+def _kokoro_dir(cache_dir: Path) -> Path:
+    return cache_dir / "kokoro"
+
+
+def _whisper_dir(cache_dir: Path, name: str) -> Path:
+    return cache_dir / "whisper" / name
+
+
+def _embedding_dir(cache_dir: Path, name: str) -> Path:
+    return cache_dir / "embeddings" / name.replace("/", "--")
 
 
 def _pinned(kind: str, table: Mapping[str, Snapshot], name: str) -> Snapshot:

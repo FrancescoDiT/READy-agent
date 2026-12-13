@@ -561,14 +561,21 @@ class FinishTests(AgentTestCase):
         self.assertEqual(await asyncio.wait_for(agent.wait_finished(), 1), 7)
         self.assertEqual(agent.state_name, "FINAL")
 
-    async def test_a_finished_machine_arms_no_more_timers(self) -> None:
+    async def test_a_finished_machine_handles_no_message_and_its_turn_has_no_deadline(self) -> None:
         agent = self.machine(turn_timeout=0.05)
         await agent.start()
+        request_id = await self.ask_and_hold("q")
         agent.finish(0)
-        await self.ask_and_hold("q")  # still handled, but no deadline is armed any more
-        await asyncio.sleep(0.1)
-        self.assertEqual(self.of(ErrorMessage), [])
-        await self.release()
+        await self.bus.publish(Ask(query="again"))  # not allowed in BUSY, yet not rejected either
+        await self.release()  # the Done of the work in flight reaches no handler
+        failure = ErrorMessage(source="EchoWorker._reply", error=RuntimeError("late"), request_id=request_id)
+        await self.bus.publish(failure)  # the turn's own failure: no handler, and no fall-back
+        await asyncio.sleep(0.1)  # past the turn's timeout
+        await self.settle()
+        self.assertEqual(agent.state_name, "BUSY")
+        self.assertEqual(self.transitions(), [(None, "REST"), ("REST", "BUSY")])
+        self.assertEqual(len(self.worker.calls), 1)
+        self.assertEqual(self.of(ErrorMessage), [failure])  # no rejection, no timeout
 
 
 class StateDeclarationTests(unittest.TestCase):

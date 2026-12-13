@@ -122,9 +122,11 @@ class Settings:
         return self.turn_timeout_s + 5.0
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] = os.environ) -> Settings:
-        """Settings from `environ` alone (also HOME and XDG_CACHE_HOME), so a test passes its own."""
-        check_openai_env(environ)
+    def from_env(cls, environ: Mapping[str, str] = os.environ, *, check_openai: bool = True) -> Settings:
+        """Settings from `environ` alone (also HOME and XDG_CACHE_HOME), so a test passes its own.
+        `check_openai=False` skips the OpenAI checks, for what never calls the model (prefetch)."""
+        if check_openai:
+            check_openai_env(environ)
         hints = _field_types(cls)
         home = _home(environ)
         values: dict[str, object] = {}

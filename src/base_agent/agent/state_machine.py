@@ -43,7 +43,11 @@ class StateMachine[C]:
     handler raises too, falls back to a fresh initial state, so the machine is never stuck.
 
     A state ends the whole run with `finish(exit_code)` (the Final pseudostate); the runtime then
-    stops the active workers, drains the bus and returns that code."""
+    stops the active workers, drains the bus and returns that code. The runtime finishes the machine
+    itself when the run ends otherwise (an active worker failed, or every one returned). Once
+    finished, the machine handles no further message: no handler runs, no AgentCommand is
+    rejected and no failed turn falls back, so the work already in flight completes and nothing
+    new is ordered."""
 
     def __init__(
         self,
@@ -104,14 +108,15 @@ class StateMachine[C]:
         self._arm(self._state)
 
     def finish(self, exit_code: int = 0) -> None:
-        """End the run with `exit_code`. Only the first call counts."""
+        """End the run with `exit_code`: from now on no message is handled. Only the first call
+        counts. A handler or on_enter that calls it still completes."""
         if self._exit_code is None:
             self._exit_code = exit_code
             self._disarm()
             self._finished.set()
 
     async def wait_finished(self) -> int:
-        """Wait until a state calls finish(); returns its exit code."""
+        """Wait until finish() is called; returns its exit code."""
         await self._finished.wait()
         assert self._exit_code is not None  # set before the event
         return self._exit_code
@@ -125,6 +130,8 @@ class StateMachine[C]:
 
     async def _on_bus_message(self, msg: BusMessage) -> None:
         async with self._lock:
+            if self._exit_code is not None:
+                return  # the Final pseudostate: the run is over
             if not self._started and isinstance(msg, ErrorMessage):
                 return  # e.g. a worker's start() failed: the run is aborted before the agent starts
             await self._ensure_started()

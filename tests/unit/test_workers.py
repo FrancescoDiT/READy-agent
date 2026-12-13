@@ -18,7 +18,7 @@ from base_agent.bus import (
 )
 from base_agent.runtime import EXIT_FAILED, EXIT_OK, AgentRuntime, attach
 from base_agent.workers import ActiveWorker, ReactiveWorker
-from tests.support import TIMEOUT, Ask, BusTestCase, BusyState, Done, EchoWorker, Journal, RestState, Work
+from tests.support import TIMEOUT, Ask, BusTestCase, BusyState, Done, EchoWorker, Journal, RestState, Work, until
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +194,34 @@ class Crashing(ActiveWorker):
         raise RuntimeError("tty is gone")
 
 
+class HeldUntilFinished(EchoWorker):
+    """An EchoWorker whose replies wait until `machine` has finished: they are then the work in
+    flight while the bus drains."""
+
+    def __init__(self, machine: StateMachine[Journal]) -> None:
+        super().__init__()
+        self.machine = machine
+
+    @on(Work)
+    async def _reply(self, msg: Work, out: Outbox) -> None:
+        self.calls.append(msg)
+        await self.machine.wait_finished()
+        await out.publish(Done(answer=f"Echo: {msg.query}", request_id=msg.request_id))
+
+
+class Asking(ActiveWorker):
+    """Asks `query`, waits until `worker` holds the turn's Work, then returns, or fails with `error`."""
+
+    def __init__(self, worker: EchoWorker, query: str, *, error: Exception | None = None) -> None:
+        self.worker, self.query, self.error = worker, query, error
+
+    async def run(self, out: Outbox) -> None:
+        await out.publish(Ask(query=self.query))
+        await until(lambda: self.worker.calls)
+        if self.error is not None:
+            raise self.error
+
+
 class Lifecycle:
     """Records start/stop calls of the workers that share it, in order."""
 
@@ -254,15 +282,16 @@ class QuittingRest(RestState):
 
 
 class AgentRuntimeTests(BusTestCase):
-    async def test_runs_until_every_active_worker_returns_then_drains(self) -> None:
+    async def test_once_every_active_worker_returns_only_the_work_in_flight_drains(self) -> None:
         journal = Journal()
-        runtime = AgentRuntime(
-            self.bus, self.machine(journal), reactive=[EchoWorker()], active=[Producer(Ask(query="a"))]
-        )
+        machine = self.machine(journal)
+        worker = HeldUntilFinished(machine)
+        runtime = AgentRuntime(self.bus, machine, reactive=[worker], active=[Asking(worker, "a")])
         self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_OK)
-        self.assertEqual(journal.answers, ["Echo: a"])  # drained before return
-        self.assertEqual(self.transitions()[0], (None, "REST"))  # the machine started before the input
-        self.assertEqual(runtime.machine.state_name, "REST")
+        self.assertEqual(machine.exit_code, EXIT_OK)  # the runtime finished the machine
+        self.assertEqual([d.answer for d in self.of(Done)], ["Echo: a"])  # drained before return
+        self.assertEqual(journal.answers, [])  # handled by no state: the run was over
+        self.assertEqual(self.transitions(), [(None, "REST"), ("REST", "BUSY")])  # started before the input
 
     async def test_an_active_worker_failure_is_reported_and_stops_the_others(self) -> None:
         forever = Forever()
@@ -288,7 +317,7 @@ class AgentRuntimeTests(BusTestCase):
             self.bus,
             self.machine(),
             reactive=[worker],
-            active=[Producer(Ask(query="a"))],
+            active=[Asking(worker, "a")],
             shutdown_timeout=0.05,
         )
         with self.assertLogs("base_agent.runtime", "WARNING"):
@@ -437,6 +466,32 @@ class FinishingRest(RestState):
         return FinishingBusy(self.machine, query=msg.query)
 
 
+class EndlessBusy(BusyState):
+    """A turn that orders the next part as soon as one is done, as a reading orders the next
+    sentence: it ends only when the run does."""
+
+    def __init__(self, machine: StateMachine[Journal], *, query: str) -> None:
+        super().__init__(machine, query=query)
+        self.parts = 0
+
+    async def on_enter(self) -> None:
+        await self._order_next()
+
+    @on(Done)
+    async def _part_done(self, msg: Done) -> None:
+        await self._order_next()
+
+    async def _order_next(self) -> None:
+        await self.machine.publish(Work(query=f"{self.query} {self.parts}", request_id=self.request_id))
+        self.parts += 1
+
+
+class EndlessRest(RestState):
+    @on(Ask)
+    async def _ask(self, msg: Ask) -> MachineState[Journal]:
+        return EndlessBusy(self.machine, query=msg.query)
+
+
 class FinishTests(BusTestCase):
     async def test_a_state_ends_the_run_with_its_exit_code(self) -> None:
         forever = Forever()
@@ -457,14 +512,24 @@ class FinishTests(BusTestCase):
         self.assertEqual(await asyncio.wait_for(task, TIMEOUT), 42)
         self.assertEqual([d.answer for d in self.of(Done)], ["Echo: a"])
 
-    async def test_a_finish_reached_while_the_work_in_flight_drains_sets_the_exit_code(self) -> None:
-        worker = EchoWorker()
-        worker.gate.clear()  # the turn is still running when the only active worker returns
+    async def test_a_state_that_would_finish_after_the_run_ended_does_not_change_the_exit_code(self) -> None:
         machine = StateMachine(self.bus, Journal(), initial=FinishingRest)
-        runtime = AgentRuntime(self.bus, machine, reactive=[worker], active=[Producer(Ask(query="a"))])
-        asyncio.get_running_loop().call_later(0.05, worker.gate.set)
-        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), 42)
-        self.assertEqual(self.transitions()[-1], ("BUSY", "FINAL"))
+        worker = HeldUntilFinished(machine)  # the turn is still running when the only active worker returns
+        runtime = AgentRuntime(self.bus, machine, reactive=[worker], active=[Asking(worker, "a")])
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_OK)
+        self.assertEqual(self.transitions()[-1], ("REST", "BUSY"))  # its Done reached no state
+
+    async def test_an_active_worker_failure_ends_the_run_and_the_state_orders_nothing_more(self) -> None:
+        machine = StateMachine(self.bus, Journal(), initial=EndlessRest)
+        worker = HeldUntilFinished(machine)
+        crash = Asking(worker, "chapter", error=RuntimeError("tty is gone"))
+        runtime = AgentRuntime(self.bus, machine, reactive=[worker], active=[crash, Forever()], shutdown_timeout=1.0)
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_FAILED)
+        self.assertEqual(machine.exit_code, EXIT_FAILED)
+        self.assertEqual([w.query for w in self.of(Work)], ["chapter 0"])  # no new order after the failure
+        self.assertEqual([d.answer for d in self.of(Done)], ["Echo: chapter 0"])  # the work in flight completed
+        (error,) = self.of(ErrorMessage)
+        self.assertEqual(error.source, "Asking.run")
 
 
 if __name__ == "__main__":

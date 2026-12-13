@@ -58,8 +58,10 @@ class AgentRuntime:
     before any input arrives), starts the machine and runs every active worker until one of these
     happens: a state calls machine.finish(code), every active worker has returned, or one has
     failed (its failure is reported as an ErrorMessage). The other active workers are then
-    cancelled, the work in flight may finish for at most `shutdown_timeout` seconds (what is
-    left is cancelled), and every started worker's stop() runs, in reverse order."""
+    cancelled and the machine is finished, if no state did it, with EXIT_OK or EXIT_FAILED: from
+    then on it handles no message, so nothing new is ordered. The work already in flight may
+    finish for at most `shutdown_timeout` seconds (what is left is cancelled), and every started
+    worker's stop() runs, in reverse order."""
 
     def __init__(
         self,
@@ -85,21 +87,23 @@ class AgentRuntime:
         return self._machine
 
     async def run(self) -> int:
-        """The exit code: the one given to machine.finish() (also while the work in flight
-        finishes), else EXIT_OK when the active workers returned and EXIT_FAILED when a worker
-        failed (the failure is already on the bus). Cancelling run() shuts the agent down the same
-        way: active workers first, then the work in flight, then every stop()."""
+        """The exit code: the one a state gave to machine.finish(), else EXIT_OK when the active
+        workers returned and EXIT_FAILED when a worker failed (the failure is already on the bus).
+        Cancelling run() shuts the agent down the same way: active workers first, then the work in
+        flight, then every stop()."""
         bus_task = asyncio.create_task(self._bus.run(), name="event-bus")
         started: list[Worker] = []
         try:
             if not await self._start_workers(started):
+                self._machine.finish(EXIT_FAILED)
                 await self._drain()  # deliver the start failure to the observers
                 return EXIT_FAILED
             await self._machine.start()
-            code = await self._run_until_done()
+            # The first finish() counts: a state's own code, when one ended the run. Otherwise the
+            # machine must not go on ordering work (e.g. the next sentence) while the bus drains.
+            self._machine.finish(await self._run_until_done())
             await self._drain()
-            machine_code = self._machine.exit_code
-            return code if machine_code is None else machine_code
+            return await self._machine.wait_finished()
         finally:
             try:
                 # cancel what the drain abandoned before stop() releases what it may still use

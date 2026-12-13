@@ -105,8 +105,4 @@ class FinalState(ReadyState):
     name = "FINAL"
 
     async def on_enter(self) -> None:
-        self.machine.finish(self.context.exit_code)
-
-    @on(QuitRequested)
-    async def _quit(self, msg: QuitRequested) -> None:
-        return None  # already quitting
+        self.machine.finish(self.context.exit_code)  # a finished machine handles no further message
