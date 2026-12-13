@@ -72,6 +72,11 @@ class DocumentWorker(ReactiveWorker):
         if msg.from_state == INGESTING and self._abandon is not None:
             self._abandon.set()  # an order already finished has no event left to set
 
+    async def start(self) -> None:
+        """Prepare the child processes of the conversions while the terminal is still READy's own:
+        the runtime starts every worker before the front-end runs."""
+        await asyncio.to_thread(self._converter.start)
+
     async def stop(self) -> None:
         """Kill the child process of a conversion still at work, and leave a book being built
         unfinished: neither must outlive READy."""

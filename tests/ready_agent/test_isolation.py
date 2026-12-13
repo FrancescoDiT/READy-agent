@@ -3,17 +3,43 @@ can be cancelled, and whose answer is checked."""
 
 import multiprocessing
 import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 import unittest
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import Final
 
 from ready_agent.text.isolation import ChildFailed, ChildRunner, Failure, OutputTooLong, _answer, resident_bytes
 
 PROMPT_S: Final = 5.0  # a stopped run ends well within this, whatever the machine
 _MB: Final = 1024 * 1024
+_ROOT: Final = Path(__file__).resolve().parents[2]  # the repository, from which tests import
+# A fresh interpreter, where multiprocessing has started nothing yet: a front-end takes sys.stderr
+# over as Textual does (with no file descriptor), then a child runs. {start} is a statement.
+_FRONT_END_TAKES_STDERR: Final = textwrap.dedent(
+    """
+    import sys
+    from tests.ready_agent.test_isolation import runner, shout
+
+    class Captured:  # Textual's stand-in for sys.stderr
+        def write(self, text): return len(text)
+        def flush(self): pass
+        def fileno(self): return -1
+
+    children = runner()
+    {start}
+    sys.stderr = Captured()
+    try:
+        print(children.run(shout, b"read").decode())
+    except Exception as exc:
+        print(type(exc).__name__, exc)
+    """
+)
 
 
 # The functions a child runs: the child imports them from this module by name.
@@ -112,6 +138,15 @@ class ChildRunnerTests(unittest.TestCase):
     def test_a_result_over_its_bound_is_too_long(self) -> None:
         self.assertIs(self.failure(runner(max_result_bytes=10), shout, b"x" * 11).failure, Failure.TOO_LONG)
         self.assertIs(self.failure(runner(), refuse).failure, Failure.TOO_LONG)
+
+    def test_children_start_after_a_front_end_took_stderr_over_once_the_runner_started(self) -> None:
+        for start, expected in (("children.start()", "READ"), ("pass", "ValueError bad value(s) in fds_to_keep")):
+            with self.subTest(start=start):
+                script = _FRONT_END_TAKES_STDERR.format(start=start)
+                done = subprocess.run(
+                    [sys.executable, "-c", script], cwd=_ROOT, capture_output=True, text=True, timeout=60, check=True
+                )
+                self.assertEqual(done.stdout.strip(), expected)
 
     def test_an_input_over_its_bound_is_refused_before_any_child_starts(self) -> None:
         with self.assertRaises(ValueError):

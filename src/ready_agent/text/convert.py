@@ -76,8 +76,9 @@ def display_name(path: Path) -> str:
 class DocumentConverter:
     """Converts one local file to a Document. Conversions may run in several threads at once; each
     PDF, Word or HTML file is parsed in a child process of its own, killed after `timeout_s` or when
-    it needs more than `max_memory_mb` (by default 40 times the size cap, at least 1 GB). close()
-    kills the child processes at work."""
+    it needs more than `max_memory_mb` (by default 40 times the size cap, at least 1 GB). start()
+    prepares the child processes, before a front-end takes the terminal over (see ChildRunner);
+    close() kills the child processes at work."""
 
     def __init__(
         self, *, max_file_mb: float, timeout_s: float = DEFAULT_TIMEOUT_S, max_memory_mb: float | None = None
@@ -103,6 +104,9 @@ class DocumentConverter:
         self._runner = ChildRunner(
             timeout_s=timeout_s, max_memory_bytes=memory, max_input_bytes=self._max_bytes, max_result_bytes=expanded
         )
+
+    def start(self) -> None:
+        self._runner.start()
 
     def convert(self, path: Path, *, doc_id: str, cancelled: threading.Event | None = None) -> Document:
         """The file at `path` as the document `doc_id`. Its title is its first heading, else the

@@ -23,6 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from functools import cache
+from multiprocessing import resource_tracker
 from multiprocessing.connection import Connection
 from multiprocessing.context import SpawnProcess
 from pathlib import Path
@@ -133,6 +134,13 @@ class ChildRunner:
                 else:
                     sender.join()
         return _answer(message)
+
+    def start(self) -> None:
+        """Start the helper process multiprocessing needs for every child it spawns: its resource
+        tracker, launched once for the program, with the file descriptor of sys.stderr. Call it
+        before a front-end replaces sys.stderr: Textual puts an object there whose descriptor is
+        -1, and a tracker launched then fails every run ("bad value(s) in fds_to_keep")."""
+        resource_tracker.ensure_running()
 
     def close(self) -> None:
         """Kill every child at work, and fail every later run as CANCELLED: the program is stopping."""
