@@ -8,7 +8,7 @@ from base_agent.bus.bus_message import BusMessage
 from base_agent.bus.handlers import on
 from base_agent.bus.outbox import Outbox
 from base_agent.workers.reactive_worker import ReactiveWorker
-from ready_agent.llm.prompt import DEFAULT_MAX_PASSAGE_CHARS, build_messages, clean_answer
+from ready_agent.llm.prompt import DEFAULT_MAX_PASSAGE_CHARS, ReadingPassage, build_messages, clean_answer
 from ready_agent.llm.service import Completion, EmptyAnswerError, LLMService
 from ready_agent.messages import AnswerReady, GenerateAnswerCmd
 
@@ -46,7 +46,7 @@ class ModelWorker(ReactiveWorker):
         messages = build_messages(
             msg.question,
             msg.top_k,
-            msg.passage,
+            ReadingPassage(msg.reading, msg.current),
             max_question_chars=self._max_question_chars,
             max_passage_chars=self._max_passage_chars,
         )

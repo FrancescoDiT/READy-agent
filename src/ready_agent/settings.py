@@ -56,6 +56,7 @@ class Settings:
     max_retries: int = 2
     turn_timeout_s: float = 90.0  # default budget of a turn; longer than a model call
     max_question_chars: int = 2_000
+    max_passage_chars: int = 6_000  # document text sent with a question: the passages and what was being read
     # retrieval
     chunker: str = "sentence_window"
     retriever: str = "hybrid_rrf"
@@ -78,13 +79,14 @@ class Settings:
     no_speech_timeout_s: float = 8.0
     # files
     max_file_mb: float = 50.0
+    convert_timeout_s: float = 120.0  # one file's parsing, in a child process killed past it
     cache_dir: Path = field(default_factory=default_cache_dir)
 
     def __post_init__(self) -> None:
         for name in ("model", "voice"):
             if not getattr(self, name).strip():
                 raise ConfigError(f"{name} must not be empty")
-        for name in ("max_completion_tokens", "max_question_chars", "top_k"):
+        for name in ("max_completion_tokens", "max_question_chars", "max_passage_chars", "top_k"):
             if getattr(self, name) < 1:
                 raise ConfigError(f"{name} must be positive")
         if self.max_retries < 0:

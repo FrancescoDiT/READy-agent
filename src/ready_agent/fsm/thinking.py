@@ -37,9 +37,11 @@ class ThinkingState(ActiveState):
     @on(ChunksRetrieved)
     async def _retrieved(self, msg: ChunksRetrieved) -> None:
         self.machine.rearm()  # the model call gets a whole turn budget of its own
-        passage = self.book.passage(self.context.last_sentence, before=PASSAGE_BEFORE, after=PASSAGE_AFTER)
+        reading, current = self.book.around(self.context.last_sentence, before=PASSAGE_BEFORE, after=PASSAGE_AFTER)
         await self.send(
-            GenerateAnswerCmd(question=self._question, top_k=msg.top_k, passage=passage, request_id=self.request_id)
+            GenerateAnswerCmd(
+                question=self._question, top_k=msg.top_k, reading=reading, current=current, request_id=self.request_id
+            )
         )
 
     @on(AnswerReady)

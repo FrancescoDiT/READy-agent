@@ -99,6 +99,42 @@ class InlineTests(unittest.TestCase):
         book = book_of("One ![](x.png) line\nwrapped  here.")
         self.assertEqual(book.sentences[0].text, "One line wrapped here.")
 
+    def test_a_url_reads_as_its_site_not_character_by_character(self) -> None:
+        book = book_of(
+            "See <https://example.com/very/long/path?q=1> for more, or visit https://www.example.org/a/b today.\n\n"
+            "Read [https://docs.example.net/x](https://docs.example.net/x), [the guide](https://x.y/z) or "
+            "www.example.info/p.\n\n"
+            "Mind http://[::1 and https://user:pw@Host.Example.com:8080/a?b=c."
+        )
+        self.assertEqual(
+            [s.text for s in book.sentences],
+            [
+                "See example.com for more, or visit example.org today.",
+                "Read docs.example.net, the guide or example.info.",
+                "Mind a link and host.example.com.",
+            ],
+        )
+
+    def test_struck_through_text_is_not_read(self) -> None:
+        book = book_of("Price was ~~100~~ 80 euros. Also the guide and ~~old **bold**~~. H~2~O stays.")
+        self.assertEqual(
+            [s.text for s in book.sentences], ["Price was 80 euros.", "Also the guide and.", "H~2~O stays."]
+        )
+
+    def test_inline_code_is_read_as_written(self) -> None:
+        book = book_of("Call `x ? y : z` then `a .b` now.")
+        self.assertEqual([s.text for s in book.sentences], ["Call x ? y : z then a .b now."])
+
+    def test_an_email_address_is_not_taken_for_a_link(self) -> None:
+        self.assertEqual(
+            book_of("Write to ann@www.example.com today.").sentences[0].text, "Write to ann@www.example.com today."
+        )
+
+    def test_an_inline_line_break_is_a_space(self) -> None:
+        for markdown in ("Line one<br>line two.", "Line one<BR />line two.", "Line one<br/>line two."):
+            with self.subTest(markdown=markdown):
+                self.assertEqual(book_of(markdown).sentences[0].text, "Line one line two.")
+
     def test_first_heading_skips_empty_headings(self) -> None:
         self.assertEqual(first_heading("Text.\n\n#\n\n## [Real](u) one\n\n# Later"), "Real one")
         self.assertIsNone(first_heading("No heading here."))

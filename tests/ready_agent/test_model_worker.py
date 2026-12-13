@@ -10,7 +10,7 @@ from typing import ClassVar, Final
 from base_agent.agent.messages import Trajectory
 from base_agent.bus import ErrorMessage
 from base_agent.runtime import attach
-from ready_agent.llm.prompt import build_messages
+from ready_agent.llm.prompt import ReadingPassage, build_messages
 from ready_agent.llm.service import (
     ChatMessage,
     Completion,
@@ -21,8 +21,11 @@ from ready_agent.llm.service import (
 )
 from ready_agent.messages import AnswerReady, GenerateAnswerCmd, RetrievedPassage
 from ready_agent.settings import Settings
+from ready_agent.text.book import Document
+from ready_agent.text.speech import build_book
 from ready_agent.workers.react.model import ModelWorker
 from tests.fake_openai import FakeOpenAIServer
+from tests.ready_agent.fakes import make_book
 from tests.support import BusTestCase, until
 
 ANSWER: Final = "It is the second sentence."
@@ -30,11 +33,13 @@ TOP_K: Final = (
     RetrievedPassage(chunk_id="c1", doc_id="d1", title="Guide", text="The bus routes every message."),
     RetrievedPassage(chunk_id="c2", doc_id="d1", title="Guide", text="Workers never hold the bus."),
 )
-READING: Final = "A worker reacts to orders."
+READING: Final = make_book(("A worker reacts to orders.",))
 
 
 def order(question: str = "What does the bus do?", request_id: str = "turn-1") -> GenerateAnswerCmd:
-    return GenerateAnswerCmd(question=question, top_k=TOP_K, passage=READING, request_id=request_id)
+    return GenerateAnswerCmd(
+        question=question, top_k=TOP_K, reading=READING.sentences, current=0, request_id=request_id
+    )
 
 
 def completion(text: str = ANSWER) -> Completion:
@@ -115,8 +120,24 @@ class AnswerTests(ModelWorkerTestCase):
 
     async def test_the_model_gets_the_grounded_prompt_of_the_order(self) -> None:
         await self.ask()
-        expected = build_messages("What does the bus do?", TOP_K, READING, max_question_chars=200)
+        expected = build_messages(
+            "What does the bus do?", TOP_K, ReadingPassage(READING.sentences, 0), max_question_chars=200
+        )
         self.assertEqual(self.service.sent, [expected])
+
+    async def test_a_large_table_next_to_the_cursor_leaves_the_retrieved_passages_in_the_prompt(self) -> None:
+        rows = "\n".join(f"| item {i} | value {i} | note about row {i} |" for i in range(300))
+        markdown = f"Intro.\n\n| a | b | c |\n|---|---|---|\n{rows}\n\nThe sentence being read says the yield doubled."
+        reading, current = build_book([Document("d", "T", markdown)]).around(2, before=3, after=1)
+        await self.ask(
+            GenerateAnswerCmd(
+                question="What does that mean?", top_k=TOP_K, reading=reading, current=current, request_id="t"
+            )
+        )
+        ((_, user),) = self.service.sent
+        self.assertIn("The sentence being read says the yield doubled.", user.content)
+        for retrieved in TOP_K:
+            self.assertIn(retrieved.text, user.content)
 
     async def test_the_answer_is_cleaned_for_speech(self) -> None:
         self.service.reply = completion("## Answer\n* It is **the second**\n  sentence, see `docs`.")

@@ -385,7 +385,8 @@ class ListeningTests(FsmTestCase):
         await self.send(TranscriptReady(text=QUESTION, request_id=self.rid(CaptureUtteranceCmd)))
         self.assertEqual(self.last(QueryRAGCmd).last_sentence, 4)
         await self.send(ChunksRetrieved(top_k=PASSAGE, request_id=self.rid(QueryRAGCmd)))
-        self.assertEqual(self.last(GenerateAnswerCmd).passage, "Two. Three. Four.")
+        order = self.last(GenerateAnswerCmd)
+        self.assertEqual(([s.text for s in order.reading], order.current), (["Two.", "Three.", "Four."], None))
         await self.send(AnswerReady(answer="Four.", request_id=self.rid(GenerateAnswerCmd)))
         await self.send(AnswerFinished(request_id=self.rid(SpeakAnswerCmd)))
         await self.send(ContinueRequested())
@@ -433,7 +434,7 @@ class ThinkingTests(FsmTestCase):
         await self.send(ChunksRetrieved(top_k=PASSAGE, request_id=self.rid(QueryRAGCmd)))
         order = self.last(GenerateAnswerCmd)
         self.assertEqual((order.question, order.top_k), (QUESTION, PASSAGE))
-        self.assertEqual(order.passage, "One. Two. Three.")  # 3 before (clipped at the start), 1 after
+        self.assertEqual(([s.text for s in order.reading], order.current), (["One.", "Two.", "Three."], 1))
         self.assertEqual(order.request_id, self.rid(QueryRAGCmd))
 
     async def test_the_answer_is_shown_and_spoken(self) -> None:

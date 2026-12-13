@@ -5,9 +5,11 @@ and sentencex splits the prose into sentences: it knows that "Dr." or "e.g." do 
 Tables and code are not read aloud: one sentence announces them, and the screen shows their
 markdown."""
 
+import re
 import textwrap
 from collections.abc import Hashable, Iterable, Sequence
 from typing import Final
+from urllib.parse import urlsplit
 
 import sentencex
 from markdown_it import MarkdownIt
@@ -18,6 +20,11 @@ from ready_agent.text.cleanup import normalise_newlines
 
 LANGUAGE: Final = "en"
 CODE_ANNOUNCEMENT: Final = "A code block, shown on screen."
+UNNAMED_LINK: Final = "a link"  # a URL whose site cannot be told
+# a URL, without the punctuation of the sentence around it
+URL: Final = re.compile(r"(?<![@\w.])(?:https?://|www\.)\S*[^\s.,;:!?)\]'\"]", re.IGNORECASE)  # not in a@www.x
+_LINE_BREAK: Final = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_PUNCTUATION: Final = tuple(".,;:!?")
 
 
 def table_announcement(rows: int) -> str:
@@ -44,17 +51,47 @@ def first_heading(markdown: str) -> str | None:
 
 
 def plain_text(inline: Token) -> str:
-    """The words of an inline token, without markup: a link reads as its text, an image as its
-    alt text, emphasis and code without their markers, inline HTML not at all."""
+    """The words of an inline token as they are spoken: a link reads as its text, an image as its
+    alt text, emphasis and code without their markers, inline HTML not at all but a <br> as the
+    space it shows, and struck-through text not at all, since it was deleted ("was ~~100~~ 80"
+    is 80). A URL reads as its site: spelled out, it is a long string of letters and symbols."""
     parts: list[str] = []
+    struck = 0  # how deep in ~~struck-through~~ text the walk is
+    after_strike = False  # struck text was just left out
     for child in inline.children or ():
-        if child.type in ("text", "code_inline"):
-            parts.append(child.content)
-        elif child.type in ("softbreak", "hardbreak"):
-            parts.append(" ")
-        elif child.type == "image":
-            parts.append(plain_text(child))  # its children are the parsed alt text
-    return " ".join("".join(parts).split())
+        match child.type:
+            case "s_open":
+                struck += 1
+            case "s_close":
+                struck -= 1
+                after_strike = not struck
+                continue
+            case _ if struck:
+                pass
+            case "text" if after_strike and parts and child.content.startswith(_PUNCTUATION):
+                parts[-1] = parts[-1].rstrip()  # "and ~~old~~." is "and.", not "and ."
+                parts.append(child.content)
+            case "text" | "code_inline":
+                parts.append(child.content)
+            case "softbreak" | "hardbreak":
+                parts.append(" ")
+            case "html_inline" if _LINE_BREAK.fullmatch(child.content.strip()):
+                parts.append(" ")
+            case "image":
+                parts.append(plain_text(child))  # its children are the parsed alt text
+        after_strike = False
+    return " ".join(URL.sub(_site, "".join(parts)).split())
+
+
+def _site(url: re.Match[str]) -> str:
+    """The site a URL points to, as a listener can follow it: "example.com" for
+    https://www.example.com/a/b?c=d."""
+    text = url.group()
+    try:
+        host = urlsplit(text if "://" in text else f"//{text}").hostname
+    except ValueError:  # e.g. an unclosed IPv6 bracket
+        host = None
+    return host.removeprefix("www.") if host else UNNAMED_LINK
 
 
 def split_sentences(text: str) -> list[str]:
@@ -69,7 +106,7 @@ def _speakable(text: str) -> bool:
 
 
 def _parser() -> MarkdownIt:
-    return MarkdownIt("commonmark").enable("table")
+    return MarkdownIt("commonmark").enable(["table", "strikethrough"])
 
 
 class _BookBuilder:

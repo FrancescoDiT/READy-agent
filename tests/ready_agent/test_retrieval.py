@@ -69,8 +69,21 @@ class BM25Tests(unittest.TestCase):
         retriever = BM25Retriever(chunks_of("x", "apple", "y", "apple", "z", "w"))
         self.assertEqual(ids(retriever.retrieve("apple")), ["c1", "c3"])
 
-    def test_words_without_weight_on_a_tiny_corpus_retrieve_nothing(self) -> None:
-        self.assertEqual(BM25Retriever(chunks_of("the cat", "the dog")).retrieve("the"), [])
+    def test_a_book_of_one_or_two_chunks_still_retrieves(self) -> None:
+        # the classic BM25 idf is 0 here for a word in one chunk of two, and negative for one in both
+        one = BM25Retriever(chunks_of("the secret ingredient is crushed eggshell"))
+        self.assertEqual(ids(one.retrieve("What is the secret ingredient?")), ["c0"])
+        two = BM25Retriever(chunks_of("the tomato harvest was large", "the secret ingredient is eggshell"))
+        self.assertEqual(ids(two.retrieve("eggshell")), ["c1"])
+        self.assertEqual(ids(two.retrieve("What is the secret ingredient?")), ["c1", "c0"])
+
+    def test_a_word_in_every_chunk_keeps_a_positive_weight_and_ties_keep_the_reading_order(self) -> None:
+        self.assertEqual(ids(BM25Retriever(chunks_of("the cat", "the dog")).retrieve("the")), ["c0", "c1"])
+
+    def test_a_chunk_without_any_query_word_is_never_returned(self) -> None:
+        retriever = BM25Retriever(chunks_of("the cat", "a dog", "birds sing"))
+        self.assertEqual(ids(retriever.retrieve("the cat", top_k=3)), ["c0"])
+        self.assertEqual(retriever.retrieve("lions"), [])
 
     def test_an_empty_corpus_query_or_wordless_corpus_retrieves_nothing(self) -> None:
         self.assertEqual(BM25Retriever([]).retrieve("anything"), [])
@@ -108,8 +121,9 @@ class HybridTests(unittest.TestCase):
         retriever.retrieve("apples")
         self.assertEqual(embedder.calls[1:], [["pears"], ["apples"]])
 
-    def test_the_dense_side_finds_chunks_that_bm25_gives_no_weight(self) -> None:
-        retriever = HybridRRFRetriever(chunks_of("the cat", "the dog"), HashingEmbedder())
+    def test_the_dense_side_finds_chunks_without_the_query_words(self) -> None:
+        vectors = {"the cat": [1.0, 0.0], "the hound": [0.0, 1.0], "dog": [0.1, 1.0]}
+        retriever = HybridRRFRetriever(chunks_of("the cat", "the hound"), ScriptedEmbedder(vectors))
         self.assertEqual(ids(retriever.retrieve("dog")), ["c1", "c0"])
 
     def test_an_empty_corpus_or_query_retrieves_nothing_without_embedding(self) -> None:

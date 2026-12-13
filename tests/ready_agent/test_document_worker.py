@@ -1,5 +1,6 @@
 """DocumentWorker on a real bus: ConvertDocCmd in, IngestProgress and MarkdownReady (or an ErrorMessage) out."""
 
+import asyncio
 import tempfile
 import threading
 from pathlib import Path
@@ -10,19 +11,38 @@ from ready_agent.messages import ConvertDocCmd, IngestProgress, MarkdownReady
 from ready_agent.text.book import Document, SentenceKind
 from ready_agent.text.convert import ConversionError, DocumentConverter
 from ready_agent.workers.react.documents import DocumentWorker
-from tests.support import BusTestCase
+from tests.support import TIMEOUT, BusTestCase, until
 
 
 class ThreadRecordingConverter(DocumentConverter):
-    """The real converter, noting the thread of every conversion."""
+    """The real converter, noting the thread of every conversion. A file named "slow..." converts
+    only when its conversion is stopped, and then fails as a stopped conversion does."""
 
     def __init__(self) -> None:
         super().__init__(max_file_mb=1)
         self.threads: list[int] = []
+        self.stops: list[threading.Event] = []  # of the slow conversions
+        self.slow_ended = threading.Event()
+        self.held = threading.Event()  # a file named "held..." converts once this is set
+        self.holding = threading.Event()
+        self.closed = False
 
-    def convert(self, path: Path, *, doc_id: str) -> Document:
+    def convert(self, path: Path, *, doc_id: str, cancelled: threading.Event | None = None) -> Document:
         self.threads.append(threading.get_ident())
-        return super().convert(path, doc_id=doc_id)
+        if path.name.startswith("held"):  # like a .md file: it does not watch `cancelled`
+            self.holding.set()
+            self.held.wait(TIMEOUT)
+        if path.name.startswith("slow") and cancelled is not None:
+            self.stops.append(cancelled)
+            stopped = cancelled.wait(TIMEOUT)
+            self.slow_ended.set()
+            if stopped:
+                raise ConversionError(f"The conversion of {path.name} was stopped.")
+        return super().convert(path, doc_id=doc_id, cancelled=cancelled)
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
 
 
 class DocumentWorkerTests(BusTestCase):
@@ -71,3 +91,39 @@ class DocumentWorkerTests(BusTestCase):
         self.assertIsInstance(error.error, ConversionError)
         self.assertEqual(str(error.error), "gone.pdf was not found: check the path.")
         self.assertEqual(self.of(MarkdownReady), [])
+
+    async def test_a_newer_order_stops_the_conversion_in_flight(self) -> None:
+        # the machine sends a new order only after leaving the turn of the previous one (a Stop)
+        await self.bus.publish(ConvertDocCmd(files=(self.write("slow.md", "Old."),), request_id="r1"))
+        await until(lambda: self.converter.stops)
+        await self.bus.publish(ConvertDocCmd(files=(self.write("new.md", "New."),), request_id="r2"))
+        await self.settle()
+        (error,) = self.of(ErrorMessage)
+        self.assertEqual((error.request_id, str(error.error)), ("r1", "The conversion of slow.md was stopped."))
+        (ready,) = self.of(MarkdownReady)
+        self.assertEqual((ready.request_id, ready.book.sentences[0].text), ("r2", "New."))
+
+    async def test_an_order_taken_over_between_two_files_says_nothing_more(self) -> None:
+        old = (self.write("held.md", "Old."), self.write("next.md", "Next."))
+        await self.bus.publish(ConvertDocCmd(files=old, request_id="r1"))
+        await asyncio.to_thread(self.converter.holding.wait, TIMEOUT)
+        await self.bus.publish(ConvertDocCmd(files=(self.write("new.md", "New."),), request_id="r2"))
+        await until(lambda: self.of(MarkdownReady))
+        self.converter.held.set()
+        await self.settle()
+        self.assertEqual([m.request_id for m in self.of(MarkdownReady)], ["r2"])
+        self.assertEqual(self.of(ErrorMessage), [])
+        self.assertFalse(any("next.md" in m.message for m in self.of(IngestProgress)))
+
+    async def test_a_conversion_ends_when_the_bus_cancels_its_reaction(self) -> None:
+        await self.bus.publish(ConvertDocCmd(files=(self.write("slow.md", "Old."),), request_id="r1"))
+        await until(lambda: self.converter.stops)
+        assert self._bus_task is not None
+        self._bus_task.cancel()  # the program is stopping
+        await asyncio.gather(self._bus_task, return_exceptions=True)
+        self.assertTrue(self.converter.stops[0].is_set())
+        self.assertTrue(await asyncio.to_thread(self.converter.slow_ended.wait, TIMEOUT))  # the thread does not hang on
+
+    async def test_stop_closes_the_converter(self) -> None:
+        await DocumentWorker(self.converter).stop()
+        self.assertTrue(self.converter.closed)

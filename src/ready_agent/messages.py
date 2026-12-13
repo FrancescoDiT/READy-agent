@@ -13,7 +13,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from base_agent.bus.bus_message import AgentCommand, Event, Priority, TurnCommand, TurnEvent, UiCommand
-from ready_agent.text.book import Book
+from ready_agent.text.book import Book, Sentence
 
 # --- requests of the user (AgentCommand) -------------------------------------------------------
 
@@ -258,7 +258,8 @@ class EmptyTranscript(TurnEvent):
 class GenerateAnswerCmd(TurnCommand):
     question: str
     top_k: tuple[RetrievedPassage, ...]
-    passage: str  # the text around the sentence being read when the user interrupted
+    reading: tuple[Sentence, ...]  # the sentences around the one being read when the user interrupted
+    current: int | None  # its position among them; None after the book's last word
 
 
 @dataclass(frozen=True, slots=True)

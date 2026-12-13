@@ -85,11 +85,11 @@ class Book:
             end += 1
         return self.sentences[start:end]
 
-    def passage(self, index: int, *, before: int, after: int) -> str:
-        """The text around sentence `index` (as shown on screen), for the question's context.
-        `index` may be len(book): the cursor after the book's last word."""
+    def around(self, index: int, *, before: int, after: int) -> tuple[tuple[Sentence, ...], int | None]:
+        """The sentences around cursor `index`, for the question's context, and the position among
+        them of sentence `index`; None when `index` is len(book), the cursor after the last word."""
         if not 0 <= index <= len(self.sentences):
             raise IndexError(f"cursor {index} is outside the book (0..{len(self.sentences)})")
         start = max(0, index - before)
         end = min(len(self.sentences), index + after + 1)
-        return " ".join(s.display for s in self.sentences[start:end])
+        return self.sentences[start:end], (index - start if index < len(self.sentences) else None)

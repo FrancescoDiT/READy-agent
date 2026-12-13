@@ -5,8 +5,10 @@ the same meaning in other words. Reciprocal rank fusion merges the two rankings 
 compare their scores, which live on different scales."""
 
 import logging
+import math
 import re
 import threading
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final, Protocol
@@ -14,13 +16,14 @@ from typing import Final, Protocol
 import numpy as np
 import numpy.typing as npt
 from fastembed import TextEmbedding
-from rank_bm25 import BM25Okapi
 
 from ready_agent.rag.contracts import Chunk, RetrieverStrategy
 
 TOP_K: Final = 4
 RRF_K: Final = 60  # the constant of reciprocal rank fusion: damps the weight of the very top ranks
 DEPTH: Final = 20  # how many results of each ranking are fused
+BM25_K1: Final = 1.5  # how fast repeating a word stops adding to a chunk's score
+BM25_B: Final = 0.75  # how much a long chunk is penalised for its length
 _WORD: Final = re.compile(r"\w+")
 
 type Vectors = npt.NDArray[np.float32]
@@ -72,27 +75,64 @@ class FastEmbedEmbedder:
             return self._model
 
 
+class BM25Index:
+    """Okapi BM25 over tokenised chunks, with the idf of Lucene: log(1 + (N - n + 0.5) / (n + 0.5))
+    for a word found in n of the N chunks. That idf stays positive, so on a book of one or two
+    chunks a word still counts (the classic log((N - n + 0.5) / (n + 0.5)) is zero or negative for
+    a word in half the chunks or more). A chunk scores only through the query words it contains:
+    one without any of them scores 0.
+
+    Each word keeps the list of the chunks that contain it, with its term-frequency weight, so a
+    query costs the postings of its words rather than a pass over every chunk."""
+
+    def __init__(self, corpus: list[list[str]], *, k1: float = BM25_K1, b: float = BM25_B) -> None:
+        total = sum(len(tokens) for tokens in corpus)
+        if not total:
+            raise ValueError("BM25 needs at least one word in the corpus")
+        average = total / len(corpus)
+        postings: dict[str, list[tuple[int, float]]] = {}
+        for position, tokens in enumerate(corpus):
+            norm = k1 * (1 - b + b * len(tokens) / average)
+            for word, tf in Counter(tokens).items():
+                postings.setdefault(word, []).append((position, tf * (k1 + 1) / (tf + norm)))
+        self._idf = {
+            word: math.log(1 + (len(corpus) - len(hits) + 0.5) / (len(hits) + 0.5)) for word, hits in postings.items()
+        }
+        self._postings = postings
+
+    def scores(self, query: list[str]) -> dict[int, float]:
+        """The score of every chunk that contains a word of `query`, by position; a repeated query
+        word counts each time, as in BM25."""
+        scores: dict[int, float] = {}
+        for word in query:
+            idf = self._idf.get(word)
+            if idf is None:
+                continue
+            for position, weight in self._postings[word]:
+                scores[position] = scores.get(position, 0.0) + idf * weight
+        return scores
+
+
 class BM25Retriever(RetrieverStrategy):
-    """Lexical retrieval with BM25 over lower-case word tokens. Only chunks with a positive score
-    are returned: on a small corpus BM25Okapi gives a word found in half the chunks or more no or
-    negative weight, and such a chunk does not match better than a chunk without the word."""
+    """Lexical retrieval with BM25 over lower-case word tokens. Only the chunks that contain a word
+    of the query are returned: a chunk without any of them does not match, however small the book."""
 
     def __init__(self, chunks: list[Chunk]) -> None:
         super().__init__(chunks)
-        self._index: BM25Okapi | None = None
+        self._index: BM25Index | None = None
         self._fit()
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
         return _WORD.findall(text.lower())
 
-    def _fit(self) -> BM25Okapi | None:
-        """The BM25 index, built once; None when no chunk has a word (BM25Okapi divides by the
-        average chunk length)."""
+    def _fit(self) -> BM25Index | None:
+        """The BM25 index, built once; None when no chunk has a word (BM25 divides by the average
+        chunk length)."""
         if self._index is None:
             corpus = [self._tokenize(chunk.text) for chunk in self.chunks]
             if any(corpus):
-                self._index = BM25Okapi(corpus)
+                self._index = BM25Index(corpus)
         return self._index
 
     def ranked(self, query: str) -> list[int]:
@@ -101,8 +141,8 @@ class BM25Retriever(RetrieverStrategy):
         index = self._fit()
         if not tokens or index is None:
             return []
-        scores = index.get_scores(tokens)
-        return sorted((i for i in range(len(self.chunks)) if scores[i] > 0), key=lambda i: (-scores[i], i))
+        scores = index.scores(tokens)
+        return sorted(scores, key=lambda i: (-scores[i], i))
 
     def retrieve(self, query: str, top_k: int = TOP_K) -> list[Chunk]:
         return [self.chunks[i] for i in self.ranked(query)[:top_k]]

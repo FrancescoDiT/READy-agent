@@ -46,13 +46,17 @@ class BookTests(unittest.TestCase):
         self.assertEqual([s.text for s in single.paragraph(1)], ["B."])
 
     def test_a_passage_is_clipped_at_both_ends(self) -> None:
-        self.assertEqual(BOOK.passage(0, before=3, after=1), "One. Two.")
-        self.assertEqual(BOOK.passage(3, before=1, after=5), "Three. Four.")
-        self.assertEqual(BOOK.passage(2, before=0, after=0), "Three.")
-        self.assertEqual(BOOK.passage(4, before=2, after=1), "Three. Four.")  # the cursor after the last word
+        def texts(index: int, before: int, after: int) -> tuple[list[str], int | None]:
+            sentences, current = BOOK.around(index, before=before, after=after)
+            return [s.text for s in sentences], current
+
+        self.assertEqual(texts(0, 3, 1), (["One.", "Two."], 0))
+        self.assertEqual(texts(3, 1, 5), (["Three.", "Four."], 1))
+        self.assertEqual(texts(2, 0, 0), (["Three."], 0))
+        self.assertEqual(texts(4, 2, 1), (["Three.", "Four."], None))  # the cursor after the last word
         for index in (-1, 5):
             with self.subTest(index=index), self.assertRaises(IndexError):
-                BOOK.passage(index, before=1, after=1)
+                BOOK.around(index, before=1, after=1)
 
     def test_the_book_is_immutable(self) -> None:
         with self.assertRaises(AttributeError):
