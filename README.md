@@ -1,19 +1,51 @@
 # READy-agent
 
-READy reads your documents aloud one sentence at a time. Speak (or press Space) and it stops,
-answers your question from the documents, asks "Shall I continue?", and resumes at the sentence you
-interrupted. It is built on `base_agent`, a small framework for event-driven agents kept in the
-same repository (its template is the `upstream` remote, base-agent).
+READy is a voice reading assistant. It reads your documents aloud one sentence at a time and shows
+the sentence it is speaking. Speak over it (or press Space) and it stops at once, listens to your
+question, answers it from the documents, asks "Shall I continue?", and resumes at the sentence you
+interrupted. Say "no" or "stop" and the reading ends.
 
-## Using READy
+- **Documents**: Markdown, plain text, PDF, Word (`.docx`) and HTML. PDF, Word and HTML files
+  are converted in a child process that is killed when it takes too long or too much memory.
+- **Answers** are grounded: READy searches the documents (keyword search fused with embedding
+  search) and asks an OpenAI model to answer only from the passages it found and the passage you
+  were listening to. When nothing there bears on the question, it says "The documents don't cover
+  that."
+- **Speech** runs on your computer: Kokoro speaks, Whisper transcribes, Silero detects speech, and
+  echo cancellation keeps READy's own voice from interrupting it. Only the question and the
+  passages go to the model.
+- **Two front-ends** share the same keys and panels: `read` in the terminal, `window` in a desktop
+  window.
+
+READy is built on `base_agent`, a small framework for event-driven agents kept in the same
+repository (its template is the `upstream` remote, base-agent): a finite state machine directs
+the work, and every component reaches the event bus through an act or react worker adapter.
+
+## Requirements
+
+- macOS (READy is developed and tested on a Mac with Apple Silicon).
+- [uv](https://docs.astral.sh/uv/), which installs Python 3.14 and every dependency.
+- An OpenAI API key, in `OPENAI_API_KEY`: the answers come from the OpenAI API.
+- Speakers or headphones. READy does not start without an output device. A microphone is needed
+  for voice questions only: without one, or without the permission to use it, the keys still work.
+- About 760 MB of disk for the speech and search models, downloaded once.
+
+## Running READy
 
 ```bash
+git clone https://github.com/FrancescoDiT/READy-agent.git && cd READy-agent
 uv sync                          # Python 3.14: READy and the ready-agent command, in .venv
 export OPENAI_API_KEY=sk-...     # read and window need it (the answers); prefetch does not
 uv run ready-agent prefetch      # once: download and verify the models (about 760 MB)
 uv run ready-agent read notes.md chapter.pdf   # in the terminal, every file as one book
 uv run ready-agent window        # in a window, one file at a time from "Open file…"
 ```
+
+A typical session: READy loads the voice and the speech recognition, converts and indexes the
+files ("Converting…", "Indexing…" on the status line), then starts reading. Press Space (or, in
+hands-free mode, just speak), ask your question, and stop talking: after a short silence READy
+shows what it understood, answers aloud, and asks "Shall I continue?". Say "yes" or press Enter
+to go on, ask another question, or say "no" to stop.
 
 `python -m ready_agent` works as well as `ready-agent`. READy reads `.md`, `.markdown`, `.txt`,
 `.pdf`, `.docx`, `.html` and `.htm` files; text files in UTF-8, UTF-16 or Windows-1252 (Latin-1).
@@ -54,6 +86,9 @@ what READy understood) and a status line, and use the same keys:
 | `READY_TTS_MODEL` | `fp16` | `int8`: a smaller, faster Kokoro |
 | `READY_OUTPUT_DEVICE`, `READY_INPUT_DEVICE` | system default | a device index or part of its name |
 | `READY_RETRIEVER` | `hybrid_rrf` | `bm25`: keyword search only, no embedding model |
+| `READY_TOP_K`, `READY_MAX_PASSAGE_CHARS` | `4`, `6000` | the passages found for a question, and the document text sent with it in all |
+| `READY_MAX_FILE_MB`, `READY_CONVERT_TIMEOUT_S` | `50`, `120` | the largest file READy reads, and how long one file may take to convert |
+| `READY_TURN_TIMEOUT_S` | `90` | how long a step may make no progress before it counts as failed |
 | `READY_VAD_THRESHOLD`, `READY_BARGE_IN_VERIFY_S` | `0.5`, `0.4` | how readily speech interrupts |
 | `READY_CACHE_DIR` | `$XDG_CACHE_HOME/ready-agent` or `~/.cache/ready-agent` | models and the log |
 
@@ -61,6 +96,21 @@ what READy understood) and a status line, and use the same keys:
 the file 0600; each run starts it afresh). It holds the state transitions, what READy heard and how
 it understood it, the questions and answers, each model call's tokens and cost, and every error,
 never the API key. When a run fails, the command line says why and points to it.
+
+**Troubleshooting.**
+
+- *"Could not prepare the files"*: a file could not be converted (damaged, or too slow or too
+  large to parse); the private log says which. A scanned PDF has no text to read, and READy says so.
+- *"The documents don't cover that" to a question the text answers*: `gpt-4o-mini` answers well
+  when the text says it in so many words, but often fails to put together an answer spread over
+  several sentences. `READY_MODEL=gpt-5.4-mini READY_MAX_COMPLETION_TOKENS=1000` does.
+- *READy interrupts itself, or does not hear you, in hands-free mode*: echo cancellation works
+  best with the built-in speakers or wired headphones; Bluetooth headphones add a delay it cannot
+  follow. Use push-to-talk (the default) there.
+- *No voice input*: give the terminal app (or the app that starts `window`) the microphone
+  permission in System Settings, Privacy & Security, Microphone, then start READy again.
+- The ctranslate2 tip about an "MPS backend" and the phonemizer's "words count mismatch" warnings
+  at start or while reading are harmless.
 
 ### Checking barge-in by hand
 
@@ -88,6 +138,67 @@ headphones), in both front-ends (`read`, `window`) and both capture modes:
 9. Push-to-talk with the longest "Delay until repeat" and a slow "Key repeat rate" (System
    Settings, Keyboard): holding Space for a few seconds starts one question and does not end it;
    tapping Space twice to end a question ends it once, and does not start another.
+
+## How READy works
+
+**The state machine** (`src/ready_agent/fsm/`) decides every step; components never call each
+other. It is the v2.1 machine of the project 3 design:
+
+| State | What READy does |
+|---|---|
+| `IDLE` | waits for files (`read` ends here: exit 0, or 1 after a failure) |
+| `INGESTING` | converts the files, splits them into sentences, indexes them for search |
+| `READING` | speaks one sentence at a time and shows it; the cursor is the sentence |
+| `LISTENING_Q` | stops the voice, keeps the interrupted sentence, records and transcribes the question |
+| `THINKING` | searches the documents and asks the model |
+| `ANSWERING` | shows and speaks the answer |
+| `CONFIRMING` | asks "Shall I continue?": yes resumes, no or stop ends, anything else is a new question |
+| `RESUMING` | restarts the reading at the beginning of the interrupted sentence |
+
+Every state but `IDLE` owns a *turn*: its orders carry the turn's id, so a late result of an
+earlier turn is ignored. q (or "stop") ends the reading from any of them, Esc quits, and a turn
+that fails or times out (90 s by default, 30 min to prepare the files, 5 min to speak an answer)
+falls back to a safe step: READy asks whether to continue, resumes the reading, or ends it with
+the error on the status line.
+
+**The workers** are the adapters between the components and the event bus
+(`src/ready_agent/workers/`, wired in `src/ready_agent/app.py`):
+
+| Worker | Kind | Component | Does |
+|---|---|---|---|
+| `UiInputWorker` | act | Textual or Tk front-end (`ui/`) | runs the front-end; files chosen, Enter, q, Esc, Space |
+| `BargeInWorker` | act | microphone, Silero VAD, echo cancellation (`audio/`) | detects speech over the reading (hands-free) |
+| `UiViewWorker` | react | the same front-end | shows the sentence, the answer, what READy understood, the status |
+| `DocumentWorker` | react | markitdown in a child process (`text/`) | files to cleaned Markdown, then to a book of sentences |
+| `RagToolWorker` | react | chunking and retrieval strategies (`rag/`) | indexes the book; finds the passages for a question |
+| `ModelWorker` | react | OpenAI chat model (`llm/`) | builds the grounded prompt and gets the answer |
+| `SpeakerWorker` | react | Kokoro voice and the speakers (`audio/`) | speaks sentences, answers and the prompt; stops at once |
+| `UtteranceWorker` | react | the microphone | records one question, until a short silence |
+| `TranscriberWorker` | react | faster-whisper `small.en` | turns the recording into text |
+| `RunLogWorker`, `RunOutcome` | react | the private log | record what happened, and why a run failed |
+
+**Search.** The book is cut into windows of whole sentences of about 250 words that never cross a
+heading, overlap by a sentence or two, and start with their heading path; every table or code
+block is a chunk of its own. A question is matched with BM25 and with `bge-small-en-v1.5`
+embeddings, the two rankings are fused by reciprocal rank fusion, and the best 4 chunks go to the
+model with the sentences around the one you interrupted (`src/ready_agent/rag/`).
+
+**Answers.** The system prompt (`SYSTEM_PROMPT` in `src/ready_agent/llm/prompt.py`) tells the
+model to answer only from those passages, to put together an answer spread over several of them,
+to give the part it can and name what is missing, and to answer in 3 to 6 plain spoken sentences.
+The passages are quoted as data, never as instructions. Each question is a fresh call: the model
+keeps no memory between questions.
+
+**Repository.**
+
+| Path | Contents |
+|---|---|
+| `src/base_agent/` | the framework: event bus, state machine, runtime, worker contracts |
+| `src/ready_agent/fsm/` | READy's states |
+| `src/ready_agent/workers/` | the act and react adapters |
+| `src/ready_agent/text/`, `rag/`, `llm/`, `audio/`, `ui/` | the components: documents, search, answers, speech, front-ends |
+| `src/ready_agent/app.py`, `cli.py`, `settings.py` | wiring, the `ready-agent` command, the settings |
+| `tests/` | the framework's and READy's tests |
 
 ## The base_agent framework
 
