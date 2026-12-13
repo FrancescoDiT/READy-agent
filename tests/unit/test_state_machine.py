@@ -1,118 +1,115 @@
-"""Unit tests of the StateMachine and of the chat agent's states, with an in-memory model."""
+"""Unit tests of the StateMachine, with the probe agent of tests.support (REST <-> BUSY)."""
 
 import asyncio
-import itertools
 import unittest
 from dataclasses import dataclass
+from uuid import uuid4
 
-from base_agent.agent import (
-    ChatMessage,
-    CommandNotAllowedError,
-    Conversation,
-    QuestionRejectedError,
-    StateMachine,
-    TurnTimeoutError,
-)
-from base_agent.agent.conversation import SYSTEM_PROMPT
-from base_agent.agent.messages import AnswerGenerated, AskAgentCommand, CallModelCommand, QuerySubmitted
-from base_agent.agent.state import IdleState, MachineState, ReasoningState
+from base_agent.agent import CommandNotAllowedError, MachineState, StateMachine, TurnTimeoutError
 from base_agent.bus import AgentCommand, ErrorMessage, on
 from base_agent.runtime import attach
-from tests.support import BusTestCase, EchoModel, until
-
-SYSTEM = ChatMessage("system", SYSTEM_PROMPT)
-
-
-def user(content: str) -> ChatMessage:
-    return ChatMessage("user", content)
-
-
-def assistant(content: str) -> ChatMessage:
-    return ChatMessage("assistant", content)
+from tests.support import (
+    Ask,
+    BusTestCase,
+    BusyState,
+    Done,
+    EchoWorker,
+    Journal,
+    RestState,
+    Started,
+    Work,
+    until,
+)
 
 
 @dataclass(frozen=True, slots=True)
 class Shutdown(AgentCommand):
-    """An AgentCommand that no state of the chat agent accepts."""
+    """An AgentCommand that no state of the probe agent accepts."""
 
 
-class FullConversation(Conversation):
-    def record_turn(self, question: str, answer: str) -> None:
-        raise RuntimeError("history is full")
+@dataclass(frozen=True, slots=True)
+class Tick(AgentCommand):
+    pass
+
+
+class FullJournal(Journal):
+    def record(self, answer: str) -> None:
+        raise RuntimeError("journal is full")
 
 
 class AgentTestCase(BusTestCase):
-    """A running bus with an in-memory model attached; agents are created by each test."""
+    """A running bus with an EchoWorker attached; agents are created by each test."""
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        self.model = EchoModel()
-        attach(self.bus, self.model)
+        self.worker = EchoWorker()
+        attach(self.bus, self.worker)
         self.run_bus()
 
     async def ask(self, query: str) -> None:
-        await self.bus.publish(AskAgentCommand(query=query))
+        await self.bus.publish(Ask(query=query))
         await self.settle()
 
     async def ask_and_hold(self, query: str) -> str:
-        """Start a turn and hold the model's reply: returns the turn's request_id."""
-        self.model.gate.clear()
-        await self.bus.publish(AskAgentCommand(query=query))
-        await until(lambda: self.model.calls)
-        return self.model.calls[-1].request_id
+        """Start a turn and hold the worker's reply: returns the turn's request_id."""
+        self.worker.gate.clear()
+        await self.bus.publish(Ask(query=query))
+        await until(lambda: self.worker.calls)
+        return self.worker.calls[-1].request_id
 
     async def release(self) -> None:
-        self.model.gate.set()
+        self.worker.gate.set()
         await self.settle()
 
     async def quiet(self) -> None:
-        """Let the bus process what is queued while a model call is held (join() would wait for it)."""
+        """Let the bus process what is queued while a reply is held (join() would wait for it)."""
         await asyncio.sleep(0.05)
 
 
-class ChatAgentTestCase(AgentTestCase):
-    """The chat agent (IdleState <-> ReasoningState), started."""
+class ProbeAgentTestCase(AgentTestCase):
+    """The probe agent, started."""
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        self.conversation = Conversation()
-        self.agent = self.machine(self.conversation)
+        self.journal = Journal()
+        self.agent = self.machine(self.journal)
         await self.agent.start()
 
 
-class TurnTests(ChatAgentTestCase):
-    async def test_a_turn_goes_idle_reasoning_idle(self) -> None:
+class TurnTests(ProbeAgentTestCase):
+    async def test_a_turn_goes_rest_busy_rest(self) -> None:
         await self.ask("q")
-        self.assertEqual(self.transitions(), [(None, "IDLE"), ("IDLE", "REASONING"), ("REASONING", "IDLE")])
-        self.assertEqual(self.agent.state_name, "IDLE")
+        self.assertEqual(self.transitions(), [(None, "REST"), ("REST", "BUSY"), ("BUSY", "REST")])
+        self.assertEqual(self.agent.state_name, "REST")
         self.assertEqual(self.of(ErrorMessage), [])
+        self.assertEqual(self.journal.answers, ["Echo: q"])
 
     async def test_the_transition_precedes_what_the_new_state_publishes(self) -> None:
         await self.ask("q")
         order = [type(m).__name__ for m in self.seen]
-        into_reasoning = order.index("StateTransition", 1)
-        self.assertLess(into_reasoning, order.index("QuerySubmitted"))
-        self.assertLess(order.index("QuerySubmitted"), order.index("CallModelCommand"))
+        into_busy = order.index("StateTransition", 1)
+        self.assertLess(into_busy, order.index("Started"))
+        self.assertLess(order.index("Started"), order.index("Work"))
 
     async def test_every_message_of_a_turn_shares_one_request_id(self) -> None:
         await self.ask("q")
-        (submitted,) = self.of(QuerySubmitted)
-        (call,) = self.of(CallModelCommand)
-        (answer,) = self.of(AnswerGenerated)
-        self.assertEqual(call.request_id, submitted.request_id)
-        self.assertEqual(answer.request_id, submitted.request_id)
+        (started,) = self.of(Started)
+        (work,) = self.of(Work)
+        (done,) = self.of(Done)
+        self.assertEqual(work.request_id, started.request_id)
+        self.assertEqual(done.request_id, started.request_id)
 
     async def test_sequential_turns_get_fresh_request_ids(self) -> None:
         for q in ("a", "b", "c"):
             await self.ask(q)
-        answers = self.of(AnswerGenerated)
-        self.assertEqual([a.answer for a in answers], ["Echo: a", "Echo: b", "Echo: c"])
-        self.assertEqual(len({a.request_id for a in answers}), 3)
+        done = self.of(Done)
+        self.assertEqual([d.answer for d in done], ["Echo: a", "Echo: b", "Echo: c"])
+        self.assertEqual(len({d.request_id for d in done}), 3)
 
     async def test_start_is_idempotent(self) -> None:
         await self.agent.start()
         await self.settle()
-        self.assertEqual(self.transitions(), [(None, "IDLE")])
+        self.assertEqual(self.transitions(), [(None, "REST")])
 
 
 class StartTests(AgentTestCase):
@@ -121,24 +118,24 @@ class StartTests(AgentTestCase):
         await self.ask("early")  # reaches the machine before start()
         await agent.start()
         await self.settle()
-        self.assertEqual(self.transitions(), [(None, "IDLE"), ("IDLE", "REASONING"), ("REASONING", "IDLE")])
-        self.assertEqual([a.answer for a in self.of(AnswerGenerated)], ["Echo: early"])
+        self.assertEqual(self.transitions(), [(None, "REST"), ("REST", "BUSY"), ("BUSY", "REST")])
+        self.assertEqual([d.answer for d in self.of(Done)], ["Echo: early"])
 
 
-class GatingTests(ChatAgentTestCase):
-    async def test_a_query_while_reasoning_is_rejected_without_ending_the_turn(self) -> None:
+class GatingTests(ProbeAgentTestCase):
+    async def test_a_query_while_busy_is_rejected_without_ending_the_turn(self) -> None:
         await self.ask_and_hold("first")
-        await self.bus.publish(AskAgentCommand(query="second"))
+        await self.bus.publish(Ask(query="second"))
         await until(lambda: self.of(ErrorMessage))
-        self.assertEqual(self.agent.state_name, "REASONING")
+        self.assertEqual(self.agent.state_name, "BUSY")
         await self.release()
         (rejected,) = self.of(ErrorMessage)
         self.assertIsInstance(rejected.error, CommandNotAllowedError)
-        self.assertEqual(str(rejected.error), "AskAgentCommand is not allowed in state REASONING")
-        self.assertIs(rejected.trigger, AskAgentCommand)
+        self.assertEqual(str(rejected.error), "Ask is not allowed in state BUSY")
+        self.assertIs(rejected.trigger, Ask)
         self.assertIsNone(rejected.request_id)  # it does not belong to the running turn
-        self.assertEqual([a.answer for a in self.of(AnswerGenerated)], ["Echo: first"])
-        self.assertEqual(self.agent.state_name, "IDLE")
+        self.assertEqual(self.journal.answers, ["Echo: first"])
+        self.assertEqual(self.agent.state_name, "REST")
 
     async def test_an_agent_command_without_a_handler_is_rejected(self) -> None:
         await self.bus.publish(Shutdown())
@@ -146,102 +143,88 @@ class GatingTests(ChatAgentTestCase):
         (rejected,) = self.of(ErrorMessage)
         self.assertIsInstance(rejected.error, CommandNotAllowedError)
         self.assertIs(rejected.trigger, Shutdown)
-        self.assertEqual(self.agent.state_name, "IDLE")
+        self.assertEqual(self.agent.state_name, "REST")
 
-    async def test_a_stale_answer_does_not_close_the_current_turn(self) -> None:
+    async def test_a_stale_reply_does_not_close_the_current_turn(self) -> None:
         request_id = await self.ask_and_hold("q")
-        await self.bus.publish(AnswerGenerated(answer="late", request_id="stale"))
+        await self.bus.publish(Done(answer="late", request_id="stale"))
         await self.quiet()
-        self.assertEqual(self.agent.state_name, "REASONING")
+        self.assertEqual(self.agent.state_name, "BUSY")
         await self.release()
-        self.assertEqual(self.agent.state_name, "IDLE")
-        self.assertEqual(self.conversation.messages[-1], assistant("Echo: q"))
-        self.assertEqual(self.of(AnswerGenerated)[-1].request_id, request_id)
+        self.assertEqual(self.agent.state_name, "REST")
+        self.assertEqual(self.journal.answers, ["Echo: q"])
+        self.assertEqual(self.of(Done)[-1].request_id, request_id)
 
     async def test_errors_of_other_turns_do_not_close_the_turn(self) -> None:
         await self.ask_and_hold("q")
         await self.bus.publish(ErrorMessage(source="x", error=RuntimeError("other turn"), request_id="not-ours"))
         await self.bus.publish(ErrorMessage(source="y", error=RuntimeError("no turn")))
         await self.quiet()
-        self.assertEqual(self.agent.state_name, "REASONING")
+        self.assertEqual(self.agent.state_name, "BUSY")
         await self.release()
-        self.assertEqual(len(self.of(AnswerGenerated)), 1)
+        self.assertEqual(self.journal.answers, ["Echo: q"])
 
     async def test_an_observer_failure_does_not_end_the_turn(self) -> None:
-        async def broken_observer(msg: QuerySubmitted) -> None:
+        async def broken_observer(msg: Started) -> None:
             raise RuntimeError("observer down")
 
-        self.bus.subscribe(QuerySubmitted, broken_observer)
+        self.bus.subscribe(Started, broken_observer)
         await self.ask_and_hold("q")
         await until(lambda: self.of(ErrorMessage))
         self.assertIsNone(self.of(ErrorMessage)[0].request_id)
-        self.assertEqual(self.agent.state_name, "REASONING")
+        self.assertEqual(self.agent.state_name, "BUSY")
         await self.release()
-        self.assertEqual(len(self.of(AnswerGenerated)), 1)
+        self.assertEqual(self.journal.answers, ["Echo: q"])
 
-
-class QuestionLimitTests(AgentTestCase):
-    async def test_an_overlong_question_is_rejected_and_the_agent_stays_idle(self) -> None:
-        agent = self.machine(Conversation(max_question_chars=5))
-        await agent.start()
-        await self.ask("too long")
-        (error,) = self.of(ErrorMessage)
-        self.assertIsInstance(error.error, QuestionRejectedError)
-        self.assertEqual(str(error.error), "the question is 8 characters long, the limit is 5")
-        self.assertIsNone(error.request_id)
-        self.assertEqual(agent.state_name, "IDLE")
-        self.assertEqual(self.model.calls, [])
-
-    async def test_a_blank_question_is_rejected(self) -> None:
-        agent = self.machine()
-        await agent.start()
+    async def test_a_handler_that_raises_outside_a_turn_rejects_the_request(self) -> None:
         await self.ask("   ")
         (error,) = self.of(ErrorMessage)
-        self.assertIsInstance(error.error, QuestionRejectedError)
-        self.assertEqual(self.model.calls, [])
+        self.assertIsInstance(error.error, ValueError)
+        self.assertIsNone(error.request_id)
+        self.assertEqual(self.agent.state_name, "REST")
+        self.assertEqual(self.worker.calls, [])
 
 
-class FailureTests(ChatAgentTestCase):
-    async def test_a_model_failure_ends_the_turn_and_the_agent_stays_usable(self) -> None:
+class FailureTests(ProbeAgentTestCase):
+    async def test_a_worker_failure_ends_the_turn_and_the_agent_stays_usable(self) -> None:
         await self.ask("fail")
         (error,) = self.of(ErrorMessage)
-        self.assertEqual(str(error.error), "model down")
-        self.assertEqual(error.request_id, self.model.calls[0].request_id)
-        self.assertEqual(self.agent.state_name, "IDLE")
-        self.assertEqual(self.conversation.messages, (SYSTEM,))  # a failed turn leaves no trace
+        self.assertEqual(str(error.error), "worker down")
+        self.assertEqual(error.request_id, self.worker.calls[0].request_id)
+        self.assertEqual(self.agent.state_name, "REST")
+        self.assertEqual(self.journal.answers, [])
         await self.ask("next")
-        self.assertEqual(self.model.calls[-1].messages, (SYSTEM, user("next")))
-        self.assertEqual(self.agent.state_name, "IDLE")
+        self.assertEqual(self.journal.answers, ["Echo: next"])
 
 
 class StateFailureTests(AgentTestCase):
     async def test_a_failure_inside_a_turn_state_is_reported_once_by_the_machine(self) -> None:
-        agent = self.machine(FullConversation())
+        agent = self.machine(FullJournal())
         await agent.start()
         await self.ask("q")
         (error,) = self.of(ErrorMessage)
-        self.assertEqual(str(error.error), "history is full")
-        self.assertEqual(error.source, "StateMachine REASONING")
-        self.assertIs(error.trigger, AnswerGenerated)
-        self.assertEqual(error.request_id, self.model.calls[0].request_id)
-        self.assertEqual(agent.state_name, "IDLE")
-        self.assertEqual(self.transitions()[-1], ("REASONING", "IDLE"))
+        self.assertEqual(str(error.error), "journal is full")
+        self.assertEqual(error.source, "StateMachine BUSY")
+        self.assertIs(error.trigger, Done)
+        self.assertEqual(error.request_id, self.worker.calls[0].request_id)
+        self.assertEqual(agent.state_name, "REST")
+        self.assertEqual(self.transitions()[-1], ("BUSY", "REST"))
 
     async def test_a_failing_on_enter_falls_back_to_the_initial_state(self) -> None:
-        class Broken(MachineState):
+        class Broken(MachineState[Journal]):
             name = "BROKEN"
 
             async def on_enter(self) -> None:
                 raise RuntimeError("cannot enter")
 
-        class Door(MachineState):
+        class Door(MachineState[Journal]):
             name = "DOOR"
 
-            @on(AskAgentCommand)
-            async def _open(self, msg: AskAgentCommand) -> MachineState:
+            @on(Ask)
+            async def _open(self, msg: Ask) -> MachineState[Journal]:
                 return Broken(self.machine)
 
-        agent = StateMachine(self.bus, Conversation(), initial=Door)
+        agent = StateMachine(self.bus, Journal(), initial=Door)
         await agent.start()
         await self.ask("q")
         self.assertEqual(agent.state_name, "DOOR")
@@ -251,56 +234,123 @@ class StateFailureTests(AgentTestCase):
         self.assertEqual(str(error.error), "cannot enter")
 
     async def test_a_failing_on_exit_falls_back_without_getting_stuck(self) -> None:
-        class Sticky(ReasoningState):
+        class Sticky(BusyState):
             async def on_exit(self) -> None:
                 raise RuntimeError("cannot leave")
 
-        class Entry(IdleState):
-            @on(AskAgentCommand)
-            async def _ask(self, msg: AskAgentCommand) -> MachineState:
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
                 return Sticky(self.machine, query=msg.query)
 
-        agent = StateMachine(self.bus, Conversation(), initial=Entry)
+        agent = StateMachine(self.bus, Journal(), initial=Entry)
         await agent.start()
         await self.ask("q")
-        self.assertEqual(agent.state_name, "IDLE")
-        self.assertEqual(self.transitions()[-1], ("REASONING", "IDLE"))
+        self.assertEqual(agent.state_name, "REST")
+        self.assertEqual(self.transitions()[-1], ("BUSY", "REST"))
         (error,) = self.of(ErrorMessage)
-        self.assertEqual(error.source, "StateMachine REASONING -> IDLE")
-        self.assertEqual(error.request_id, self.model.calls[0].request_id)
+        self.assertEqual(error.source, "StateMachine BUSY -> REST")
+        self.assertEqual(error.request_id, self.worker.calls[0].request_id)
         await self.ask("again")  # the fresh initial state accepts new queries
-        self.assertEqual(len(self.model.calls), 2)
+        self.assertEqual(len(self.worker.calls), 2)
 
     async def test_a_failure_in_a_state_without_a_turn_is_reported_by_the_bus(self) -> None:
-        class Fragile(MachineState):
+        class Fragile(MachineState[Journal]):
             name = "FRAGILE"
 
-            @on(AskAgentCommand)
-            async def _ask(self, msg: AskAgentCommand) -> None:
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> None:
                 raise RuntimeError("idle failure")
 
-        agent = StateMachine(self.bus, Conversation(), initial=Fragile)
+        agent = StateMachine(self.bus, Journal(), initial=Fragile)
         await agent.start()
         await self.ask("q")
         (error,) = self.of(ErrorMessage)
         self.assertEqual(str(error.error), "idle failure")
-        self.assertIs(error.trigger, AskAgentCommand)
+        self.assertIs(error.trigger, Ask)
         self.assertIsNone(error.request_id)
         self.assertEqual(agent.state_name, "FRAGILE")
+
+    async def test_a_turn_state_without_an_error_handler_falls_back_on_a_failure(self) -> None:
+        class Careless(MachineState[Journal]):
+            """Owns a turn but says nothing about failures."""
+
+            name = "CARELESS"
+
+            def __init__(self, machine: StateMachine[Journal], *, query: str) -> None:
+                super().__init__(machine)
+                self._request_id = str(uuid4())
+                self._query = query
+
+            @property
+            def request_id(self) -> str:
+                return self._request_id
+
+            async def on_enter(self) -> None:
+                await self.machine.publish(Work(query=self._query, request_id=self._request_id))
+
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
+                return Careless(self.machine, query=msg.query)
+
+        agent = StateMachine(self.bus, Journal(), initial=Entry)
+        await agent.start()
+        await self.ask("fail")
+        self.assertEqual(agent.state_name, "REST")
+        self.assertEqual(self.transitions()[-1], ("CARELESS", "REST"))
+        self.assertEqual(len(self.of(ErrorMessage)), 1)  # the worker's failure, not reported twice
+
+
+class ContextTests(AgentTestCase):
+    async def test_every_state_reads_the_one_context_of_the_machine(self) -> None:
+        journal = Journal()
+        agent = self.machine(journal)
+        self.assertIs(agent.context, journal)
+        self.assertIs(RestState(agent).context, journal)
+        self.assertIs(BusyState(agent, query="q").context, journal)
+
+    async def test_the_context_survives_a_fall_back(self) -> None:
+        journal = Journal()
+        agent = self.machine(journal)
+        await agent.start()
+        await self.ask("first")
+        await self.ask("fail")  # the turn fails: the machine goes back to a fresh REST
+        await self.ask("second")
+        self.assertIs(agent.context, journal)
+        self.assertEqual(journal.answers, ["Echo: first", "Echo: second"])
+
+
+class SlowState(BusyState):
+    """A turn with its own, shorter timeout than the machine's default."""
+
+    timeout = 0.05
+
+
+class PatientState(BusyState):
+    """A turn that keeps itself alive: every Tick re-arms its timer."""
+
+    timeout = 0.1
+
+    @on(Tick)
+    async def _tick(self, msg: Tick) -> None:
+        self.machine.rearm()
 
 
 class TurnTimeoutTests(AgentTestCase):
     async def test_a_turn_that_outlives_the_timeout_is_ended(self) -> None:
-        agent = self.machine(turn_timeout=0.05)
+        journal = Journal()
+        agent = self.machine(journal, turn_timeout=0.05)
         await agent.start()
         await self.ask_and_hold("q")
-        await until(lambda: agent.state_name == "IDLE")
+        await until(lambda: agent.state_name == "REST")
         (error,) = self.of(ErrorMessage)
         self.assertIsInstance(error.error, TurnTimeoutError)
-        self.assertEqual(error.request_id, self.model.calls[0].request_id)
-        await self.release()  # the late answer is ignored
-        self.assertEqual(agent.conversation.messages, (SYSTEM,))
-        self.assertEqual(agent.state_name, "IDLE")
+        self.assertEqual(str(error.error), "the turn did not finish within 0.05s")
+        self.assertEqual(error.request_id, self.worker.calls[0].request_id)
+        await self.release()  # the late reply is ignored
+        self.assertEqual(journal.answers, [])
+        self.assertEqual(agent.state_name, "REST")
 
     async def test_the_deadline_is_cancelled_when_the_turn_ends_in_time(self) -> None:
         agent = self.machine(turn_timeout=0.1)
@@ -310,73 +360,144 @@ class TurnTimeoutTests(AgentTestCase):
         await self.settle()
         self.assertEqual(self.of(ErrorMessage), [])
 
-    def test_the_turn_timeout_must_be_positive(self) -> None:
-        with self.assertRaises(ValueError):
-            self.machine(turn_timeout=0)
+    async def test_a_state_timeout_overrides_the_machine_default(self) -> None:
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
+                return SlowState(self.machine, query=msg.query)
 
+        agent = StateMachine(self.bus, Journal(), initial=Entry, turn_timeout=60)
+        await agent.start()
+        await self.ask_and_hold("q")
+        await until(lambda: agent.state_name == "REST")
+        (error,) = self.of(ErrorMessage)
+        self.assertEqual(str(error.error), "the turn did not finish within 0.05s")
 
-class ConversationFlowTests(ChatAgentTestCase):
-    async def test_every_state_reads_the_conversation_of_the_machine(self) -> None:
-        self.assertIs(self.agent.conversation, self.conversation)
-        self.assertIs(IdleState(self.agent).conversation, self.conversation)
-        self.assertIs(ReasoningState(self.agent, query="q").conversation, self.conversation)
+    async def test_a_state_timeout_applies_without_a_machine_default(self) -> None:
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
+                return SlowState(self.machine, query=msg.query)
 
-    async def test_the_second_turn_sends_the_whole_history(self) -> None:
-        await self.ask("first")
-        await self.ask("second")
-        self.assertEqual(
-            self.model.calls[1].messages, (SYSTEM, user("first"), assistant("Echo: first"), user("second"))
-        )
+        agent = StateMachine(self.bus, Journal(), initial=Entry)
+        await agent.start()
+        await self.ask_and_hold("q")
+        await until(lambda: agent.state_name == "REST")
+        self.assertIsInstance(self.of(ErrorMessage)[0].error, TurnTimeoutError)
 
-    async def test_the_prefix_sent_to_the_model_never_changes(self) -> None:
-        for q in ("a", "b", "c"):
-            await self.ask(q)
-        sent = [call.messages for call in self.model.calls]
-        for earlier, later in itertools.pairwise(sent):
-            self.assertEqual(later[: len(earlier)], earlier)  # append-only: a cacheable prefix
+    async def test_rearm_keeps_a_turn_alive_while_it_makes_progress(self) -> None:
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
+                return PatientState(self.machine, query=msg.query)
 
-    async def test_the_command_carries_an_immutable_snapshot(self) -> None:
-        await self.ask("q")
-        (call,) = self.model.calls
-        self.assertIsInstance(call.messages, tuple)
-        self.assertEqual(call.messages, (SYSTEM, user("q")))  # the answer recorded later is not in it
-        self.assertEqual(len(self.conversation), 3)
-
-    async def test_rejected_queries_and_stale_answers_are_not_recorded(self) -> None:
-        await self.ask_and_hold("first")
-        await self.bus.publish(AskAgentCommand(query="second"))
-        await self.bus.publish(AnswerGenerated(answer="late", request_id="stale"))
+        agent = StateMachine(self.bus, Journal(), initial=Entry)
+        await agent.start()
+        await self.ask_and_hold("q")
+        for _ in range(5):  # 0.25 s in all, more than twice the timeout
+            await asyncio.sleep(0.05)
+            await self.bus.publish(Tick())
+        await self.quiet()
+        self.assertEqual(agent.state_name, "BUSY")
+        self.assertEqual(self.of(ErrorMessage), [])
+        await until(lambda: agent.state_name == "REST")  # no more ticks: it times out
+        self.assertIsInstance(self.of(ErrorMessage)[0].error, TurnTimeoutError)
         await self.release()
-        self.assertEqual(self.conversation.messages, (SYSTEM, user("first"), assistant("Echo: first")))
+
+    async def test_a_timeout_error_that_is_not_the_live_deadline_is_dropped(self) -> None:
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
+                return PatientState(self.machine, query=msg.query)
+
+        agent = StateMachine(self.bus, Journal(), initial=Entry)
+        await agent.start()
+        request_id = await self.ask_and_hold("q")
+        # e.g. a deadline that fired, then was superseded by a re-arm before it was handled
+        stale = ErrorMessage(source="StateMachine BUSY", error=TurnTimeoutError("stale"), request_id=request_id)
+        await self.bus.publish(stale)
+        await self.quiet()
+        self.assertEqual(agent.state_name, "BUSY")
+        await self.release()
+        self.assertEqual(agent.state_name, "REST")
+
+    def test_the_turn_timeout_must_be_positive_and_finite(self) -> None:
+        for bad in (0, -1, float("nan"), float("inf")):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                self.machine(turn_timeout=bad)
+
+
+class FinishTests(AgentTestCase):
+    async def test_finish_records_the_first_exit_code_only(self) -> None:
+        agent = self.machine()
+        self.assertIsNone(agent.exit_code)
+        agent.finish(3)
+        agent.finish(0)
+        self.assertEqual(agent.exit_code, 3)
+        self.assertEqual(await asyncio.wait_for(agent.wait_finished(), 1), 3)
+
+    async def test_a_state_can_finish_the_run(self) -> None:
+        class Final(MachineState[Journal]):
+            name = "FINAL"
+
+            async def on_enter(self) -> None:
+                self.machine.finish(7)
+
+        class Entry(RestState):
+            @on(Shutdown)
+            async def _quit(self, msg: Shutdown) -> MachineState[Journal]:
+                return Final(self.machine)
+
+        agent = StateMachine(self.bus, Journal(), initial=Entry)
+        await agent.start()
+        await self.bus.publish(Shutdown())
+        self.assertEqual(await asyncio.wait_for(agent.wait_finished(), 1), 7)
+        self.assertEqual(agent.state_name, "FINAL")
+
+    async def test_a_finished_machine_arms_no_more_timers(self) -> None:
+        agent = self.machine(turn_timeout=0.05)
+        await agent.start()
+        agent.finish(0)
+        await self.ask_and_hold("q")  # still handled, but no deadline is armed any more
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.of(ErrorMessage), [])
+        await self.release()
 
 
 class StateDeclarationTests(unittest.TestCase):
-    def test_the_handlers_of_the_chat_states(self) -> None:
-        self.assertEqual(set(IdleState._handlers), {AskAgentCommand})
-        self.assertEqual(set(ReasoningState._handlers), {AnswerGenerated, ErrorMessage})
+    def test_the_handlers_of_the_probe_states(self) -> None:
+        self.assertEqual(set(RestState._handlers), {Ask})
+        self.assertEqual(set(BusyState._handlers), {Done, ErrorMessage})
 
     def test_a_subclass_inherits_handlers_and_can_add_some(self) -> None:
-        class Polite(IdleState):
+        class Polite(RestState):
             @on(Shutdown)
             async def _bye(self, msg: Shutdown) -> None:
                 return None
 
-        self.assertEqual(set(Polite._handlers), {AskAgentCommand, Shutdown})
-        self.assertEqual(set(IdleState._handlers), {AskAgentCommand})  # the base is untouched
+        self.assertEqual(set(Polite._handlers), {Ask, Shutdown})
+        self.assertEqual(set(RestState._handlers), {Ask})  # the base is untouched
 
     def test_two_handlers_for_one_type_in_one_state_are_refused(self) -> None:
-        with self.assertRaisesRegex(TypeError, "handles AskAgentCommand twice"):
+        with self.assertRaisesRegex(TypeError, "handles Ask twice"):
 
-            class Confused(MachineState):
+            class Confused(MachineState[Journal]):
                 name = "CONFUSED"
 
-                @on(AskAgentCommand)
-                async def _a(self, msg: AskAgentCommand) -> None:
+                @on(Ask)
+                async def _a(self, msg: Ask) -> None:
                     return None
 
-                @on(AskAgentCommand)
-                async def _b(self, msg: AskAgentCommand) -> None:
+                @on(Ask)
+                async def _b(self, msg: Ask) -> None:
                     return None
+
+    def test_a_state_timeout_must_be_positive_and_finite(self) -> None:
+        for bad in (0, -1.0, float("nan"), float("inf")):
+            with self.subTest(bad), self.assertRaisesRegex(TypeError, "timeout"):
+
+                class Bad(BusyState):
+                    timeout = bad
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 [project]
-name = "base-agent"
+name = "ready-agent"
 version = "0.1.0"
-description = "Add your description here"
+description = "Reads documents aloud, answers spoken questions about them from the documents, then resumes reading."
 readme = "README.md"
 authors = [
     { name = "Francesco Di Tullio" }
@@ -22,8 +22,8 @@ dependencies = [
     "textual>=8.2.8",
 ]
 
-[project.scripts]
-base-agent = "base_agent:main"
+[tool.uv.build-backend]
+module-name = ["ready_agent", "base_agent"]
 
 [build-system]
 requires = ["uv_build>=0.12.13,<0.13.0"]

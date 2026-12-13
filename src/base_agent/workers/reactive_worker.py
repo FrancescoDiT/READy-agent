@@ -16,6 +16,7 @@ class ReactiveWorker:
     only (results, facts) and only until the reaction returns, so a reactive worker can neither
     act on its own nor give orders that bypass the state machine. Failures travel by raising: the
     bus turns them into an ErrorMessage (which ends the turn when the trigger was a TurnCommand).
+    The runtime calls start() before the agent starts and stop() after the bus has drained.
     """
 
     # what a reactive worker may publish: facts, never orders
@@ -34,6 +35,14 @@ class ReactiveWorker:
         for kind in cls.publishes:
             if not issubclass(kind, Event):
                 raise TypeError(f"{cls.__qualname__}.publishes may list only Events, not {kind.__name__}")
+
+    async def start(self) -> None:
+        """Called once by the runtime before the agent starts (load models, open devices).
+        Raising aborts the run before any message flows."""
+
+    async def stop(self) -> None:
+        """Called once by the runtime after the bus has drained, if start() succeeded, also when
+        the run failed: release what start() acquired."""
 
     def reactions(self) -> list[tuple[type[BusMessage], Reaction]]:
         """(message type, bound reaction) pairs, as the runtime subscribes them."""

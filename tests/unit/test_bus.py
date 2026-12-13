@@ -18,6 +18,7 @@ from base_agent.bus import (
     PublishNotAllowedError,
     TurnCommand,
     TurnEvent,
+    UiCommand,
     UnroutedCommandError,
     on,
 )
@@ -41,6 +42,11 @@ class Plain(BusMessage):
 
 
 @dataclass(frozen=True, slots=True)
+class Show(UiCommand):
+    text: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class Request(AgentCommand):
     pass
 
@@ -56,6 +62,10 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(Ping().priority, Priority.NORMAL)
         self.assertEqual(ErrorMessage(source="s", error=RuntimeError()).priority, Priority.HIGH)
         self.assertLess(Priority.HIGH, Priority.NORMAL)
+
+    def test_a_ui_command_is_neither_an_event_nor_a_command(self) -> None:
+        self.assertFalse(issubclass(UiCommand, Event | Command))
+        self.assertEqual(Show().priority, Priority.NORMAL)
 
     def test_error_message_is_neither_an_event_nor_a_command(self) -> None:
         err = ErrorMessage(source="s", error=RuntimeError())
@@ -313,6 +323,33 @@ class FailureTests(BusTestCase):
         self.assertTrue(cancelled.is_set())
         self.assertEqual(self.of(ErrorMessage), [])
         await asyncio.wait_for(self.bus.join(), TIMEOUT)  # the cancelled dispatch was marked done
+
+
+class UiCommandTests(BusTestCase):
+    async def test_a_ui_command_nobody_shows_is_not_an_error(self) -> None:
+        self.run_bus()
+        await self.bus.publish(Show(text="hi"))
+        await self.settle()
+        self.assertEqual(self.of(ErrorMessage), [])
+
+    async def test_every_view_receives_it_and_a_failing_view_ends_no_turn(self) -> None:
+        shown: list[str] = []
+
+        async def view(msg: Show) -> None:
+            shown.append(msg.text)
+
+        async def broken_view(msg: UiCommand) -> None:
+            raise RuntimeError("panel gone")
+
+        self.bus.subscribe(Show, view)
+        self.bus.subscribe(UiCommand, broken_view)
+        self.run_bus()
+        await self.bus.publish(Show(text="hi"))
+        await self.settle()
+        self.assertEqual(shown, ["hi"])
+        (error,) = self.of(ErrorMessage)
+        self.assertEqual(str(error.error), "panel gone")
+        self.assertIsNone(error.request_id)
 
 
 class HandlersTests(unittest.TestCase):

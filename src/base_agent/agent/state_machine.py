@@ -1,13 +1,13 @@
 import asyncio
+import math
 from collections.abc import Callable
 
-from base_agent.agent.conversation import Conversation
 from base_agent.agent.messages import StateTransition
 from base_agent.agent.state.machine_state import MachineState
 from base_agent.bus.bus_message import AgentCommand, BusMessage, ErrorMessage, Event, TurnEvent
 from base_agent.bus.event_bus import EventBus
 
-type StateFactory = Callable[[StateMachine], MachineState]
+type StateFactory[C] = Callable[[StateMachine[C]], MachineState[C]]
 
 
 class CommandNotAllowedError(RuntimeError):
@@ -15,38 +15,50 @@ class CommandNotAllowedError(RuntimeError):
 
 
 class TurnTimeoutError(TimeoutError):
-    """A turn did not finish within the turn timeout."""
+    """A turn did not finish within its state's timeout."""
 
 
-class StateMachine:
-    """The agent: it owns the conversation and the current state, and gates every request.
+class StateMachine[C]:
+    """The agent: it owns the session context and the current state, and gates every request.
 
     It executes every AgentCommand and observes every Event and ErrorMessage; the current state
     decides what to do with each (see MachineState). Messages are handled one at a time under a
     lock (Run-to-Completion): the bus dispatches each message in its own task, so without the lock
     two handlers could interleave in the middle of a transition.
 
+    The context is one agent-defined object for the whole run: it survives every transition and
+    every fall-back, so a failure never loses what the agent knows.
+
     Any failure inside a state that owns a turn ends the turn: the machine reports it as an
-    ErrorMessage of that turn and falls back to a fresh initial state, so it is never stuck. A turn
-    that outlives `turn_timeout` seconds is ended the same way."""
+    ErrorMessage of that turn and the state's @on(ErrorMessage) handler decides where to go; a state
+    without one falls back to a fresh initial state, so the machine is never stuck. A turn that
+    outlives its state's timeout (or `turn_timeout`, the default) is ended the same way.
+
+    A state ends the whole run with `finish(exit_code)` (the Final pseudostate); the runtime then
+    stops the active workers, drains the bus and returns that code."""
 
     def __init__(
         self,
         bus: EventBus,
-        conversation: Conversation,
+        context: C,
         *,
-        initial: StateFactory,
+        initial: StateFactory[C],
         turn_timeout: float | None = None,
     ) -> None:
-        if turn_timeout is not None and turn_timeout <= 0:
-            raise ValueError("turn_timeout must be positive")
+        if turn_timeout is not None and not (math.isfinite(turn_timeout) and turn_timeout > 0):
+            raise ValueError("turn_timeout must be a positive number of seconds")
         self._bus = bus
-        self._conversation = conversation
+        self._context = context
         self._initial = initial
         self._turn_timeout = turn_timeout
         self._deadline: asyncio.TimerHandle | None = None
+        # the timeout ErrorMessage of the current arming, still to be handled; any other
+        # TurnTimeoutError is stale (the state re-armed or left meanwhile) and is dropped
+        self._live_timeout: ErrorMessage | None = None
         self._lock = asyncio.Lock()
         self._started = False
+        self._exit_code: int | None = None
+        self._finished = asyncio.Event()
         self._state = initial(self)
         for topic in (AgentCommand, Event, ErrorMessage):
             bus.subscribe(topic, self._on_bus_message)
@@ -56,10 +68,15 @@ class StateMachine:
         return self._state.name
 
     @property
-    def conversation(self) -> Conversation:
-        return self._conversation
+    def context(self) -> C:
+        return self._context
 
-    def initial_state(self) -> MachineState:
+    @property
+    def exit_code(self) -> int | None:
+        """The code passed to finish(), or None while the run goes on."""
+        return self._exit_code
+
+    def initial_state(self) -> MachineState[C]:
         """A fresh instance of the resting state, the target of a finished or failed turn."""
         return self._initial(self)
 
@@ -71,6 +88,25 @@ class StateMachine:
     async def publish(self, msg: BusMessage) -> None:
         """How states talk to the bus."""
         await self._bus.publish(msg)
+
+    def rearm(self) -> None:
+        """Restart the current turn's timer: for a state whose work goes on as long as it makes
+        progress (e.g. one reply per sentence). Call it from a handler or on_enter."""
+        self._disarm()
+        self._arm(self._state)
+
+    def finish(self, exit_code: int = 0) -> None:
+        """End the run with `exit_code`. Only the first call counts."""
+        if self._exit_code is None:
+            self._exit_code = exit_code
+            self._disarm()
+            self._finished.set()
+
+    async def wait_finished(self) -> int:
+        """Wait until a state calls finish(); returns its exit code."""
+        await self._finished.wait()
+        assert self._exit_code is not None  # set before the event
+        return self._exit_code
 
     # Lock held by the caller. A message can reach the machine before start() ran: without this,
     # start() would later "enter" a state it is no longer in.
@@ -85,6 +121,10 @@ class StateMachine:
             state = self._state
             if isinstance(msg, TurnEvent | ErrorMessage) and msg.request_id != state.request_id:
                 return  # it belongs to another turn (late, or foreign): never to this state
+            if isinstance(msg, ErrorMessage) and isinstance(msg.error, TurnTimeoutError):
+                if msg is not self._live_timeout:
+                    return  # a deadline the state has re-armed or left since
+                self._live_timeout = None
             handler = state.handler_for(msg)
             if handler is None:
                 if isinstance(msg, AgentCommand):
@@ -95,54 +135,55 @@ class StateMachine:
                             trigger=type(msg),
                         )
                     )
+                elif isinstance(msg, ErrorMessage) and msg.request_id is not None:
+                    # the turn failed and the state does not say what to do: it must not hang
+                    await self._fall_back(None, run_exit=True)
                 return
             try:
                 next_state = await handler(msg)
             except Exception as exc:
                 if state.request_id is None:
                     raise  # no turn to end: the bus reports the failure
-                await self._fall_back(f"StateMachine {state.name}", exc, type(msg), state.request_id, run_exit=True)
+                report = ErrorMessage(
+                    source=f"StateMachine {state.name}", error=exc, trigger=type(msg), request_id=state.request_id
+                )
+                await self._fall_back(report, run_exit=True)
                 return
             if next_state is not None:
                 await self._transition(next_state)
 
     # Lock held by the caller.
-    async def _transition(self, new_state: MachineState) -> None:
+    async def _transition(self, new_state: MachineState[C]) -> None:
         previous = self._state
         try:
             self._disarm()
             await previous.on_exit()
         except Exception as exc:  # noqa: BLE001 - reported by _fall_back, the machine recovers
-            await self._fall_back(
-                f"StateMachine {previous.name} -> {new_state.name}", exc, None, previous.request_id, run_exit=False
+            report = ErrorMessage(
+                source=f"StateMachine {previous.name} -> {new_state.name}", error=exc, request_id=previous.request_id
             )
+            await self._fall_back(report, run_exit=False)
             return
         self._state = new_state
         try:
             await self._enter(new_state, previous=previous.name)
         except Exception as exc:  # noqa: BLE001 - reported by _fall_back, the machine recovers
-            # never stay half-transitioned (e.g. in REASONING with no CallModelCommand published)
-            await self._fall_back(
-                f"StateMachine {previous.name} -> {new_state.name}", exc, None, new_state.request_id, run_exit=True
+            # never stay half-transitioned (e.g. in a turn state whose order was never published)
+            report = ErrorMessage(
+                source=f"StateMachine {previous.name} -> {new_state.name}", error=exc, request_id=new_state.request_id
             )
+            await self._fall_back(report, run_exit=True)
 
-    async def _enter(self, state: MachineState, *, previous: str | None) -> None:
+    async def _enter(self, state: MachineState[C], *, previous: str | None) -> None:
         await self.publish(StateTransition(from_state=previous, to_state=state.name))
         self._arm(state)
         await state.on_enter()
 
-    # Report the failure as an ErrorMessage of the turn, leave the failed state, enter a fresh
+    # Report the failure (unless it is already on the bus), leave the failed state, enter a fresh
     # initial state. publish_nowait: recovery must not suspend.
-    async def _fall_back(
-        self,
-        source: str,
-        exc: Exception,
-        trigger: type[BusMessage] | None,
-        request_id: str | None,
-        *,
-        run_exit: bool,
-    ) -> None:
-        self._bus.publish_nowait(ErrorMessage(source=source, error=exc, trigger=trigger, request_id=request_id))
+    async def _fall_back(self, report: ErrorMessage | None, *, run_exit: bool) -> None:
+        if report is not None:
+            self._bus.publish_nowait(report)
         failed = self._state
         self._disarm()
         if run_exit:
@@ -153,23 +194,24 @@ class StateMachine:
         self._state = self.initial_state()
         await self._enter(self._state, previous=failed.name)
 
-    def _arm(self, state: MachineState) -> None:
+    def _arm(self, state: MachineState[C]) -> None:
         request_id = state.request_id
-        if self._turn_timeout is not None and request_id is not None:
+        timeout = state.timeout if state.timeout is not None else self._turn_timeout
+        if timeout is not None and request_id is not None and self._exit_code is None:
             loop = asyncio.get_running_loop()
-            self._deadline = loop.call_later(self._turn_timeout, self._expire, state.name, request_id)
+            self._deadline = loop.call_later(timeout, self._expire, state.name, request_id, timeout)
 
     def _disarm(self) -> None:
+        self._live_timeout = None
         if self._deadline is not None:
             self._deadline.cancel()
             self._deadline = None
 
-    def _expire(self, state_name: str, request_id: str) -> None:
+    def _expire(self, state_name: str, request_id: str, timeout: float) -> None:
         self._deadline = None
-        self._bus.publish_nowait(
-            ErrorMessage(
-                source=f"StateMachine {state_name}",
-                error=TurnTimeoutError(f"the turn did not finish within {self._turn_timeout}s"),
-                request_id=request_id,
-            )
+        self._live_timeout = ErrorMessage(
+            source=f"StateMachine {state_name}",
+            error=TurnTimeoutError(f"the turn did not finish within {timeout}s"),
+            request_id=request_id,
         )
+        self._bus.publish_nowait(self._live_timeout)

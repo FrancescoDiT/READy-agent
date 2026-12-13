@@ -7,6 +7,7 @@ from base_agent.bus.bus_message import (
     Priority,
     TurnCommand,
     TurnEvent,
+    UiCommand,
 )
 from base_agent.bus.event_bus import EventBus, HandlerCancelledError, UnroutedCommandError
 from base_agent.bus.handlers import on
@@ -26,6 +27,7 @@ __all__ = [
     "PublishNotAllowedError",
     "TurnCommand",
     "TurnEvent",
+    "UiCommand",
     "UnroutedCommandError",
     "on",
 ]

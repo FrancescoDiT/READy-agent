@@ -4,7 +4,7 @@ import asyncio
 import unittest
 from dataclasses import dataclass
 
-from base_agent.agent.messages import AnswerGenerated, AskAgentCommand, CallModelCommand
+from base_agent.agent import MachineState, StateMachine
 from base_agent.bus import (
     BusMessage,
     Command,
@@ -13,11 +13,12 @@ from base_agent.bus import (
     Outbox,
     OutboxClosedError,
     PublishNotAllowedError,
+    UiCommand,
     on,
 )
-from base_agent.runtime import AgentRuntime, attach
+from base_agent.runtime import EXIT_FAILED, EXIT_OK, AgentRuntime, attach
 from base_agent.workers import ActiveWorker, ReactiveWorker
-from tests.support import TIMEOUT, BusTestCase, EchoModel
+from tests.support import TIMEOUT, Ask, BusTestCase, Done, EchoWorker, Journal, RestState, Work
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +29,11 @@ class Ping(Event):
 @dataclass(frozen=True, slots=True)
 class Pong(Event):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class Banner(UiCommand):
+    text: str
 
 
 class PingPong(ReactiveWorker):
@@ -71,27 +77,57 @@ class ReactiveWorkerContractTests(BusTestCase):
         class Rogue(ReactiveWorker):
             @on(Ping)
             async def _order(self, msg: Ping, out: Outbox) -> None:
-                await out.publish(CallModelCommand(query="q", request_id="r", messages=()))
+                await out.publish(Work(query="q", request_id="r"))
 
-        attach(self.bus, Rogue())
+        await self._assert_refused(Rogue(), Work)
+
+    async def test_a_reactive_worker_cannot_drive_the_screen(self) -> None:
+        class Rogue(ReactiveWorker):
+            @on(Ping)
+            async def _show(self, msg: Ping, out: Outbox) -> None:
+                await out.publish(Banner(text="hi"))
+
+        await self._assert_refused(Rogue(), Banner)
+
+    async def _assert_refused(self, worker: ReactiveWorker, kind: type[BusMessage]) -> None:
+        attach(self.bus, worker)
         self.run_bus()
         await self.bus.publish(Ping())
         await self.settle()
         (error,) = self.of(ErrorMessage)
         self.assertIsInstance(error.error, PublishNotAllowedError)
-        self.assertEqual(self.of(CallModelCommand), [])
+        self.assertEqual(self.of(kind), [])
+
+    async def test_a_reactive_worker_may_observe_ui_commands(self) -> None:
+        shown: list[str] = []
+
+        class View(ReactiveWorker):
+            @on(Banner)
+            async def _show(self, msg: Banner, out: Outbox) -> None:
+                shown.append(msg.text)
+
+        attach(self.bus, View())
+        self.run_bus()
+        await self.bus.publish(Banner(text="hello"))
+        await self.settle()
+        self.assertEqual(shown, ["hello"])
 
     def test_the_contract_is_checked_when_the_class_is_created(self) -> None:
         with self.assertRaisesRegex(TypeError, "state machine"):
 
             class Bypass(ReactiveWorker):  # executing a request to the agent bypasses the gate
-                @on(AskAgentCommand)
-                async def _ask(self, msg: AskAgentCommand, out: Outbox) -> None: ...
+                @on(Ask)
+                async def _ask(self, msg: Ask, out: Outbox) -> None: ...
 
         with self.assertRaises(TypeError):
 
             class Orders(ReactiveWorker):
                 publishes = (Command,)
+
+        with self.assertRaises(TypeError):
+
+            class Screen(ReactiveWorker):
+                publishes = (Banner,)
 
     def test_a_worker_without_reactions_is_refused(self) -> None:
         class Idle(ReactiveWorker):
@@ -123,13 +159,14 @@ class ActiveWorkerContractTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             NoRun()  # ty: ignore[abstract-class-instantiation]
 
-    def test_an_active_worker_may_not_declare_orders_for_workers(self) -> None:
-        with self.assertRaises(TypeError):
+    def test_an_active_worker_may_not_declare_orders_or_screen_updates(self) -> None:
+        for kind in (Work, Banner):
+            with self.subTest(kind.__name__), self.assertRaises(TypeError):
 
-            class Orders(ActiveWorker):
-                publishes = (CallModelCommand,)
+                class Orders(ActiveWorker):
+                    publishes = (kind,)
 
-                async def run(self, out: Outbox) -> None: ...
+                    async def run(self, out: Outbox) -> None: ...
 
 
 class Producer(ActiveWorker):
@@ -157,51 +194,170 @@ class Crashing(ActiveWorker):
         raise RuntimeError("tty is gone")
 
 
+class Lifecycle:
+    """Records start/stop calls of the workers that share it, in order."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+
+class HookedReactive(ReactiveWorker):
+    def __init__(self, name: str, log: Lifecycle, *, fail_start: bool = False, fail_stop: bool = False) -> None:
+        self.name, self.log, self.fail_start, self.fail_stop = name, log, fail_start, fail_stop
+
+    async def start(self) -> None:
+        self.log.calls.append(f"start {self.name}")
+        if self.fail_start:
+            raise RuntimeError(f"{self.name} cannot start")
+
+    async def stop(self) -> None:
+        self.log.calls.append(f"stop {self.name}")
+        if self.fail_stop:
+            raise RuntimeError(f"{self.name} cannot stop")
+
+    @on(Ping)
+    async def _ping(self, msg: Ping, out: Outbox) -> None:
+        self.log.calls.append(f"ping {self.name}")
+
+
+class HookedActive(Producer):
+    def __init__(self, name: str, log: Lifecycle, *messages: BusMessage) -> None:
+        super().__init__(*messages)
+        self.name, self.log = name, log
+
+    async def start(self) -> None:
+        self.log.calls.append(f"start {self.name}")
+
+    async def run(self, out: Outbox) -> None:
+        self.log.calls.append(f"run {self.name}")
+        await super().run(out)
+
+    async def stop(self) -> None:
+        self.log.calls.append(f"stop {self.name}")
+
+
+class FinalState(MachineState[Journal]):
+    name = "FINAL"
+
+    async def on_enter(self) -> None:
+        self.machine.finish(42)
+
+
+class QuittingRest(RestState):
+    """REST that ends the run when it receives Ask("quit")."""
+
+    @on(Ask)
+    async def _ask(self, msg: Ask) -> MachineState[Journal]:
+        if msg.query == "quit":
+            return FinalState(self.machine)
+        return await super()._ask(msg)
+
+
 class AgentRuntimeTests(BusTestCase):
     async def test_runs_until_every_active_worker_returns_then_drains(self) -> None:
-        model = EchoModel()
+        journal = Journal()
         runtime = AgentRuntime(
-            self.bus, self.machine(), reactive=[model], active=[Producer(AskAgentCommand(query="a"))]
+            self.bus, self.machine(journal), reactive=[EchoWorker()], active=[Producer(Ask(query="a"))]
         )
-        self.assertTrue(await asyncio.wait_for(runtime.run(), TIMEOUT))
-        self.assertEqual([m.answer for m in self.of(AnswerGenerated)], ["Echo: a"])  # drained before return
-        self.assertEqual(self.transitions()[0], (None, "IDLE"))  # the machine started before the input
-        self.assertEqual(runtime.machine.state_name, "IDLE")
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_OK)
+        self.assertEqual(journal.answers, ["Echo: a"])  # drained before return
+        self.assertEqual(self.transitions()[0], (None, "REST"))  # the machine started before the input
+        self.assertEqual(runtime.machine.state_name, "REST")
 
     async def test_an_active_worker_failure_is_reported_and_stops_the_others(self) -> None:
         forever = Forever()
         runtime = AgentRuntime(self.bus, self.machine(), active=[forever, Crashing()])
-        self.assertFalse(await asyncio.wait_for(runtime.run(), TIMEOUT))
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_FAILED)
         (error,) = self.of(ErrorMessage)
         self.assertEqual(error.source, "Crashing.run")
         self.assertEqual(str(error.error), "tty is gone")
         self.assertTrue(forever.cancelled)
 
     async def test_an_active_worker_cannot_give_orders_to_workers(self) -> None:
-        rogue = Producer(CallModelCommand(query="q", request_id="r", messages=()))
-        runtime = AgentRuntime(self.bus, self.machine(), reactive=[EchoModel()], active=[rogue])
-        self.assertFalse(await asyncio.wait_for(runtime.run(), TIMEOUT))
+        rogue = Producer(Work(query="q", request_id="r"))
+        runtime = AgentRuntime(self.bus, self.machine(), reactive=[EchoWorker()], active=[rogue])
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_FAILED)
         (error,) = self.of(ErrorMessage)
         self.assertIsInstance(error.error, PublishNotAllowedError)
-        self.assertEqual(self.of(CallModelCommand), [])
+        self.assertEqual(self.of(Work), [])
 
     async def test_drain_gives_up_after_the_shutdown_timeout(self) -> None:
-        model = EchoModel()
-        model.gate.clear()  # the turn never finishes
+        worker = EchoWorker()
+        worker.gate.clear()  # the turn never finishes
         runtime = AgentRuntime(
             self.bus,
             self.machine(),
-            reactive=[model],
-            active=[Producer(AskAgentCommand(query="a"))],
+            reactive=[worker],
+            active=[Producer(Ask(query="a"))],
             shutdown_timeout=0.05,
         )
         with self.assertLogs("base_agent.runtime", "WARNING"):
-            self.assertTrue(await asyncio.wait_for(runtime.run(), TIMEOUT))
-        self.assertEqual(runtime.machine.state_name, "REASONING")
+            self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_OK)
+        self.assertEqual(runtime.machine.state_name, "BUSY")
 
     def test_shutdown_timeout_must_be_positive(self) -> None:
-        with self.assertRaises(ValueError):
-            AgentRuntime(self.bus, self.machine(), shutdown_timeout=0)
+        for bad in (0, -1, float("nan")):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                AgentRuntime(self.bus, self.machine(), shutdown_timeout=bad)
+
+
+class LifecycleHookTests(BusTestCase):
+    async def test_workers_start_before_the_agent_and_stop_after_the_drain_in_reverse_order(self) -> None:
+        log = Lifecycle()
+        reactive = HookedReactive("model", log)
+        active = HookedActive("mic", log, Ping())
+        runtime = AgentRuntime(self.bus, self.machine(), reactive=[reactive], active=[active])
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_OK)
+        self.assertEqual(log.calls, ["start model", "start mic", "run mic", "ping model", "stop mic", "stop model"])
+        self.assertEqual(self.transitions()[0], (None, "REST"))
+
+    async def test_a_failing_start_aborts_the_run_and_stops_only_the_started_workers(self) -> None:
+        log = Lifecycle()
+        first = HookedReactive("first", log)
+        broken = HookedReactive("broken", log, fail_start=True)
+        never = HookedActive("never", log, Ping())
+        runtime = AgentRuntime(self.bus, self.machine(), reactive=[first, broken], active=[never])
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_FAILED)
+        self.assertEqual(log.calls, ["start first", "start broken", "stop first"])
+        (error,) = self.of(ErrorMessage)
+        self.assertEqual(error.source, "HookedReactive.start")
+        self.assertEqual(str(error.error), "broken cannot start")
+
+    async def test_a_failing_stop_is_logged_and_the_other_workers_still_stop(self) -> None:
+        log = Lifecycle()
+        workers = [HookedReactive("a", log), HookedReactive("b", log, fail_stop=True)]
+        runtime = AgentRuntime(self.bus, self.machine(), reactive=workers)
+        with self.assertLogs("base_agent.runtime", "ERROR") as logged:
+            self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_OK)
+        self.assertEqual(log.calls, ["start a", "start b", "stop b", "stop a"])
+        self.assertIn("b cannot stop", logged.output[0])
+
+    async def test_workers_stop_even_when_an_active_worker_fails(self) -> None:
+        log = Lifecycle()
+        runtime = AgentRuntime(self.bus, self.machine(), reactive=[HookedReactive("model", log)], active=[Crashing()])
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_FAILED)
+        self.assertEqual(log.calls, ["start model", "stop model"])
+
+
+class FinishTests(BusTestCase):
+    async def test_a_state_ends_the_run_with_its_exit_code(self) -> None:
+        forever = Forever()
+        machine = StateMachine(self.bus, Journal(), initial=QuittingRest)
+        runtime = AgentRuntime(self.bus, machine, active=[forever, Producer(Ask(query="quit"))])
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), 42)
+        self.assertTrue(forever.cancelled)  # the active workers were stopped
+        self.assertEqual(self.transitions()[-1], ("REST", "FINAL"))
+
+    async def test_the_work_in_flight_drains_before_the_run_returns(self) -> None:
+        journal = Journal()
+        machine = StateMachine(self.bus, journal, initial=QuittingRest)
+        worker = EchoWorker()
+        runtime = AgentRuntime(self.bus, machine, reactive=[worker], active=[Producer(Ask(query="a")), Forever()])
+        task = asyncio.create_task(runtime.run())
+        await asyncio.sleep(0.05)
+        await self.bus.publish(Ask(query="quit"))
+        self.assertEqual(await asyncio.wait_for(task, TIMEOUT), 42)
+        self.assertEqual([d.answer for d in self.of(Done)], ["Echo: a"])
 
 
 if __name__ == "__main__":

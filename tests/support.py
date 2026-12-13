@@ -1,21 +1,23 @@
-"""Shared test scaffolding: a bus harness, an in-memory model, scripted keyboards, child envs."""
+"""Shared test scaffolding: a bus harness and a tiny probe agent that exercises the framework.
+
+The probe agent has two states: REST (the initial state, accepts Ask) and BUSY (owns one turn: it
+orders Work and waits for Done). EchoWorker executes the Work."""
 
 import asyncio
-import os
 import unittest
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Final
+from uuid import uuid4
 
-from base_agent.agent.conversation import Conversation
-from base_agent.agent.messages import AnswerGenerated, CallModelCommand, StateTransition
-from base_agent.agent.state import IdleState
+from base_agent.agent.messages import StateTransition
+from base_agent.agent.state.machine_state import MachineState
 from base_agent.agent.state_machine import StateMachine
-from base_agent.bus.bus_message import BusMessage
+from base_agent.bus.bus_message import AgentCommand, BusMessage, ErrorMessage, TurnCommand, TurnEvent
 from base_agent.bus.event_bus import EventBus
 from base_agent.bus.handlers import on
 from base_agent.bus.outbox import Outbox
 from base_agent.workers.reactive_worker import ReactiveWorker
-from tests.fake_openai import API_KEY, FakeOpenAIServer
 
 TIMEOUT: Final = 5.0
 
@@ -28,52 +30,92 @@ async def until(predicate: Callable[[], object]) -> None:
             await asyncio.sleep(0.005)
 
 
-def scripted(*lines: str) -> Callable[[str], str]:
-    """A read_line that returns the given lines, then raises EOFError like input() on Ctrl-D."""
-    it = iter(lines)
-
-    def read_line(prompt: str) -> str:
-        try:
-            return next(it)
-        except StopIteration:
-            raise EOFError from None
-
-    return read_line
+@dataclass(frozen=True, slots=True)
+class Ask(AgentCommand):
+    query: str
 
 
-def child_env(server: FakeOpenAIServer, **extra: str) -> dict[str, str]:
-    """Environment of a child agent process: an allowlist of the parent's, never its OPENAI_*
-    variables (a real key must not leak into tests), pointed at the fake server."""
-    keep = ("PATH", "HOME", "LANG", "LC_ALL", "SYSTEMROOT", "TMPDIR", "VIRTUAL_ENV", "PYTHONPATH")
-    env = {name: os.environ[name] for name in keep if name in os.environ}
-    return (
-        env
-        | {
-            "OPENAI_API_KEY": API_KEY,
-            "OPENAI_BASE_URL": server.base_url,
-            "NO_PROXY": "127.0.0.1,localhost",
-            "PYTHONUNBUFFERED": "1",
-        }
-        | extra
-    )
+@dataclass(frozen=True, slots=True)
+class Started(TurnEvent):
+    query: str
 
 
-class EchoModel(ReactiveWorker):
-    """An in-memory model: answers "Echo: <query>", fails on the query "fail", and holds every
-    reply while `gate` is cleared."""
+@dataclass(frozen=True, slots=True)
+class Work(TurnCommand):
+    query: str
+
+
+@dataclass(frozen=True, slots=True)
+class Done(TurnEvent):
+    answer: str
+
+
+@dataclass
+class Journal:
+    """The probe agent's session context: the answers of the finished turns."""
+
+    answers: list[str] = field(default_factory=list)
+
+    def record(self, answer: str) -> None:
+        self.answers.append(answer)
+
+
+class RestState(MachineState[Journal]):
+    """Waiting for a query: the only state that accepts Ask."""
+
+    name = "REST"
+
+    @on(Ask)
+    async def _ask(self, msg: Ask) -> MachineState[Journal]:
+        if not msg.query.strip():
+            raise ValueError("the question is empty")  # rejects the query, the agent stays at REST
+        return BusyState(self.machine, query=msg.query)
+
+
+class BusyState(MachineState[Journal]):
+    """One turn: orders Work and waits for Done, or for a failure of the turn."""
+
+    name = "BUSY"
+
+    def __init__(self, machine: StateMachine[Journal], *, query: str) -> None:
+        super().__init__(machine)
+        self.query = query
+        self._request_id = str(uuid4())
+
+    @property
+    def request_id(self) -> str:
+        return self._request_id
+
+    async def on_enter(self) -> None:
+        await self.machine.publish(Started(query=self.query, request_id=self._request_id))
+        await self.machine.publish(Work(query=self.query, request_id=self._request_id))
+
+    @on(Done)
+    async def _done(self, msg: Done) -> MachineState[Journal]:
+        self.context.record(msg.answer)
+        return self.machine.initial_state()
+
+    @on(ErrorMessage)
+    async def _failed(self, msg: ErrorMessage) -> MachineState[Journal]:
+        return self.machine.initial_state()
+
+
+class EchoWorker(ReactiveWorker):
+    """Executes Work: answers "Echo: <query>", fails on the query "fail", and holds every reply
+    while `gate` is cleared."""
 
     def __init__(self) -> None:
-        self.calls: list[CallModelCommand] = []
+        self.calls: list[Work] = []
         self.gate = asyncio.Event()
         self.gate.set()
 
-    @on(CallModelCommand)
-    async def _reply(self, msg: CallModelCommand, out: Outbox) -> None:
+    @on(Work)
+    async def _reply(self, msg: Work, out: Outbox) -> None:
         self.calls.append(msg)
         await self.gate.wait()
         if msg.query == "fail":
-            raise RuntimeError("model down")
-        await out.publish(AnswerGenerated(answer=f"Echo: {msg.query}", request_id=msg.request_id))
+            raise RuntimeError("worker down")
+        await out.publish(Done(answer=f"Echo: {msg.query}", request_id=msg.request_id))
 
 
 class BusTestCase(unittest.IsolatedAsyncioTestCase):
@@ -105,10 +147,10 @@ class BusTestCase(unittest.IsolatedAsyncioTestCase):
     def transitions(self) -> list[tuple[str | None, str]]:
         return [(m.from_state, m.to_state) for m in self.of(StateTransition)]
 
-    def machine(self, conversation: Conversation | None = None, *, turn_timeout: float | None = None) -> StateMachine:
+    def machine(self, journal: Journal | None = None, *, turn_timeout: float | None = None) -> StateMachine[Journal]:
         return StateMachine(
             self.bus,
-            conversation if conversation is not None else Conversation(),
-            initial=IdleState,
+            journal if journal is not None else Journal(),
+            initial=RestState,
             turn_timeout=turn_timeout,
         )

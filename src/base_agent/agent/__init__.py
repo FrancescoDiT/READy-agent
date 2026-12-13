@@ -1,11 +1,12 @@
-from base_agent.agent.conversation import ChatMessage, Conversation, QuestionRejectedError
+from base_agent.agent.messages import StateTransition, Trajectory
+from base_agent.agent.state.machine_state import MachineState
 from base_agent.agent.state_machine import CommandNotAllowedError, StateMachine, TurnTimeoutError
 
 __all__ = [
-    "ChatMessage",
     "CommandNotAllowedError",
-    "Conversation",
-    "QuestionRejectedError",
+    "MachineState",
     "StateMachine",
+    "StateTransition",
+    "Trajectory",
     "TurnTimeoutError",
 ]

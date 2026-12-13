@@ -1,6 +1,6 @@
 """The bus vocabulary every agent shares: the message kinds and ErrorMessage.
 
-An agent defines its own messages (see base_agent.agent.messages) by subclassing these kinds.
+An agent defines its own messages by subclassing these kinds.
 All messages are frozen, slotted dataclasses: once published, nobody can change them.
 """
 
@@ -54,6 +54,15 @@ class TurnCommand(Command):
     """An order issued for one turn. When its executor fails, the failure ends that turn."""
 
     request_id: str = field(kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class UiCommand(BusMessage):
+    """A fire-and-forget update for whatever shows the agent to the user (a panel, a status line).
+
+    States publish it; any number of views observe it. It is neither a Command nor an Event: a
+    UiCommand nobody shows is not an error, a view that fails never ends a turn, and workers cannot
+    publish it (their outboxes allow only Events and AgentCommands)."""
 
 
 @dataclass(frozen=True, slots=True)
