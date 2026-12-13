@@ -73,7 +73,7 @@ def in_view(app: ReadyApp, position: int) -> bool:
 
 
 def long_answer(last: str) -> str:
-    """An answer of the longest kind the model gives (200 tokens), which ends with `last`."""
+    """An answer longer than the prompt asks for (11 sentences), which ends with `last`."""
     return " ".join(["The chapter says that retrieval grounds each answer in passages of the book."] * 10 + [last])
 
 

@@ -38,8 +38,8 @@ what READy understood) and a status line, and use the same keys:
 | Key | Action |
 |---|---|
 | Enter | continue reading (when asked "Shall I continue?") |
-| q | stop reading, back to idle |
-| Esc or Ctrl-D | quit |
+| q | stop reading, as saying "stop" does: back to idle in the window, while `read` ends |
+| Esc or Ctrl-D | quit at once, whatever READy is doing |
 | Space | push-to-talk mode, while reading with the microphone on: start a question, or end it early (press once, no need to hold: holding it starts one question only, but let a second pass after releasing it before you press again; the footer then reads "Done") |
 
 **Settings** are environment variables, `READY_<FIELD>` for every field of
@@ -48,7 +48,8 @@ what READy understood) and a status line, and use the same keys:
 | Variable | Default | |
 |---|---|---|
 | `READY_CAPTURE_MODE` | `push_to_talk` | `hands_free`: speaking over READy interrupts it (with echo cancellation) |
-| `READY_MODEL` | `gpt-4o-mini` | the OpenAI model that answers (`OPENAI_BASE_URL` for another server) |
+| `READY_MODEL` | `gpt-4o-mini` | the OpenAI model that answers (`OPENAI_BASE_URL` for another server); `gpt-5.4-mini` puts together answers spread over the text better |
+| `READY_MAX_COMPLETION_TOKENS` | `400` | the answer's length cap; a reasoning model such as `gpt-5.4-mini` spends part of it reasoning: give it `1000` |
 | `READY_VOICE`, `READY_SPEED` | `af_heart`, `1.0` | the Kokoro voice, and its speed (0.5 to 2.0) |
 | `READY_TTS_MODEL` | `fp16` | `int8`: a smaller, faster Kokoro |
 | `READY_OUTPUT_DEVICE`, `READY_INPUT_DEVICE` | system default | a device index or part of its name |

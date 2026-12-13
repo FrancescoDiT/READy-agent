@@ -91,7 +91,10 @@ class Price:
 # The published prices of the models READy has been used with. A model missing here still works:
 # its calls only report no cost.
 PRICES: Final[Mapping[str, Price]] = MappingProxyType(
-    {"gpt-4o-mini": Price(input=0.15, cached_input=0.075, output=0.60)},
+    {
+        "gpt-4o-mini": Price(input=0.15, cached_input=0.075, output=0.60),
+        "gpt-5.4-mini": Price(input=0.75, cached_input=0.075, output=4.50),
+    },
 )
 
 _SNAPSHOT: Final = re.compile(r"-\d{4}-\d{2}-\d{2}$")  # the date suffix of a model snapshot

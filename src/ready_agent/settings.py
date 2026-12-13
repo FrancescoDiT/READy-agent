@@ -51,7 +51,7 @@ class Settings:
 
     # answers
     model: str = "gpt-4o-mini"  # OpenAI shuts it down on 2027-01-14: change it here
-    max_completion_tokens: int = 200  # a short spoken answer
+    max_completion_tokens: int = 400  # a spoken answer of a few sentences; a reasoning model needs more
     call_timeout_s: float = 30.0  # one model call, SDK retries included
     max_retries: int = 2
     turn_timeout_s: float = 90.0  # default budget of a turn; longer than a model call
