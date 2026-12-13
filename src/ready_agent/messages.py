@@ -77,6 +77,15 @@ class IngestProgress(Event):
     message: str
 
 
+@dataclass(frozen=True, slots=True)
+class AudioUnavailable(Event):
+    """A sound device cannot be used, e.g. the terminal has no microphone permission. READy goes
+    on without it where it can (the keys still work); the status line says why."""
+
+    device: str  # "microphone" or "speaker"
+    reason: str
+
+
 # --- documents and RAG (TurnCommand / TurnEvent) ------------------------------------------------
 
 
