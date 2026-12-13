@@ -41,9 +41,10 @@ declares what it reacts to with `@on(MessageType)` and returns the next state (o
 - an `AgentCommand` the current state has no handler for is **rejected** (`CommandNotAllowedError`);
 - a state that owns a turn exposes `request_id` and receives only that turn's `TurnEvent`s and
   `ErrorMessage`s, so a late answer of an old turn can never close the current one;
-- any failure inside a turn state, a failing `on_enter`/`on_exit`, or a turn that outlives its
-  timeout ends the turn: the state's `@on(ErrorMessage)` handler decides where to go, and a state
-  without one falls back to a fresh initial state, so the machine never gets stuck;
+- a worker's failure, a handler or `on_enter` of a turn state that raises, or a turn that
+  outlives its timeout ends the turn: the state's `@on(ErrorMessage)` handler decides where to go.
+  A state without one (or whose `@on(ErrorMessage)` raises too), and a failing `on_exit`, fall back
+  to a fresh initial state, so the machine never gets stuck;
 - a state's `timeout` class attribute overrides the machine's `turn_timeout`, and
   `self.machine.rearm()` restarts the timer of a turn that is making progress;
 - every state reads the agent's **session context** as `self.context`: one object for the whole
@@ -64,13 +65,14 @@ kinds their contract allows:
 **AgentRuntime** (`runtime.py`) wires the workers to the bus and starts the bus. It calls every
 worker's `start()` (reactive workers first), starts the machine and runs the active workers until
 a state calls `finish(code)`, every active worker returns, or one fails (the failure is reported
-and the others are cancelled). It then lets the work in flight finish within a shutdown timeout,
-calls `stop()` in reverse order, and returns the exit code.
+and the others are cancelled). It then lets the work in flight finish within a shutdown timeout
+(cancelling what is left), calls `stop()` in reverse order, and returns the exit code; a
+`finish(code)` reached while the work in flight finishes still sets it. Cancelling `run()` shuts
+down the same way.
 
 ## Creating an agent on the framework
 
-The composition root (`ready_agent/app.py` here) is the only place where components are built and
-wired. An agent usually needs:
+The composition root (an `app.py`) is the only place where components are built and wired. An agent usually needs:
 
 1. **Messages**, subclassing the kinds above:
 
@@ -159,5 +161,7 @@ uvx ruff check src tests && uvx ruff format --check src tests
 uvx ty check --python .venv/bin/python src tests
 ```
 
-`tests/unit` covers the framework with a two-state probe agent (`tests/support.py`). No test uses
-the network: `tests/fake_openai.py` is a local server that speaks the Chat Completions wire format.
+`tests/unit` covers the framework with a two-state probe agent (`tests/support.py`), and
+`tests/ready_agent` covers READy, with fake workers in place of files, audio and the model. No test
+uses the network: `tests/fake_openai.py` is a local server that speaks the Chat Completions wire
+format, for the model adapter's tests.

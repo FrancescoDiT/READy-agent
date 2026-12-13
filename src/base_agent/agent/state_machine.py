@@ -1,6 +1,7 @@
 import asyncio
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from base_agent.agent.messages import StateTransition
 from base_agent.agent.state.machine_state import MachineState
@@ -18,6 +19,12 @@ class TurnTimeoutError(TimeoutError):
     """A turn did not finish within its state's timeout."""
 
 
+@dataclass(frozen=True, slots=True)
+class _TurnDeadline(ErrorMessage):
+    """The machine's own timeout report. Its type tells it apart from a worker failure that
+    happens to be a TurnTimeoutError, which ends the turn like any other failure."""
+
+
 class StateMachine[C]:
     """The agent: it owns the session context and the current state, and gates every request.
 
@@ -29,10 +36,11 @@ class StateMachine[C]:
     The context is one agent-defined object for the whole run: it survives every transition and
     every fall-back, so a failure never loses what the agent knows.
 
-    Any failure inside a state that owns a turn ends the turn: the machine reports it as an
-    ErrorMessage of that turn and the state's @on(ErrorMessage) handler decides where to go; a state
-    without one falls back to a fresh initial state, so the machine is never stuck. A turn that
-    outlives its state's timeout (or `turn_timeout`, the default) is ended the same way.
+    Any failure inside a state that owns a turn ends the turn: a worker's failure, a handler or
+    on_enter of the state raising, or the turn outliving its state's timeout (`turn_timeout` by
+    default). The machine reports it as an ErrorMessage of that turn and the state's
+    @on(ErrorMessage) handler decides where to go. A state without one, or whose @on(ErrorMessage)
+    handler raises too, falls back to a fresh initial state, so the machine is never stuck.
 
     A state ends the whole run with `finish(exit_code)` (the Final pseudostate); the runtime then
     stops the active workers, drains the bus and returns that code."""
@@ -117,11 +125,13 @@ class StateMachine[C]:
 
     async def _on_bus_message(self, msg: BusMessage) -> None:
         async with self._lock:
+            if not self._started and isinstance(msg, ErrorMessage):
+                return  # e.g. a worker's start() failed: the run is aborted before the agent starts
             await self._ensure_started()
             state = self._state
             if isinstance(msg, TurnEvent | ErrorMessage) and msg.request_id != state.request_id:
                 return  # it belongs to another turn (late, or foreign): never to this state
-            if isinstance(msg, ErrorMessage) and isinstance(msg.error, TurnTimeoutError):
+            if isinstance(msg, _TurnDeadline):
                 if msg is not self._live_timeout:
                     return  # a deadline the state has re-armed or left since
                 self._live_timeout = None
@@ -147,7 +157,10 @@ class StateMachine[C]:
                 report = ErrorMessage(
                     source=f"StateMachine {state.name}", error=exc, trigger=type(msg), request_id=state.request_id
                 )
-                await self._fall_back(report, run_exit=True)
+                if isinstance(msg, ErrorMessage):
+                    await self._fall_back(report, run_exit=True)  # the state failed at handling a failure
+                else:
+                    await self._report_turn_failure(state, report)
                 return
             if next_state is not None:
                 await self._transition(next_state)
@@ -167,11 +180,20 @@ class StateMachine[C]:
         self._state = new_state
         try:
             await self._enter(new_state, previous=previous.name)
-        except Exception as exc:  # noqa: BLE001 - reported by _fall_back, the machine recovers
-            # never stay half-transitioned (e.g. in a turn state whose order was never published)
+        except Exception as exc:  # noqa: BLE001 - reported to the state, the machine recovers
             report = ErrorMessage(
                 source=f"StateMachine {previous.name} -> {new_state.name}", error=exc, request_id=new_state.request_id
             )
+            await self._report_turn_failure(new_state, report)
+
+    # Lock held by the caller. A turn state that fails decides where to go, like for a worker's
+    # failure: the report reaches its @on(ErrorMessage) handler through the bus (its timer is still
+    # armed). A state that cannot handle it is left at once: never stay half-transitioned, e.g. in
+    # a turn state whose order was never published.
+    async def _report_turn_failure(self, state: MachineState[C], report: ErrorMessage) -> None:
+        if state.request_id is not None and state.handler_for(report) is not None:
+            self._bus.publish_nowait(report)
+        else:
             await self._fall_back(report, run_exit=True)
 
     async def _enter(self, state: MachineState[C], *, previous: str | None) -> None:
@@ -209,7 +231,7 @@ class StateMachine[C]:
 
     def _expire(self, state_name: str, request_id: str, timeout: float) -> None:
         self._deadline = None
-        self._live_timeout = ErrorMessage(
+        self._live_timeout = _TurnDeadline(
             source=f"StateMachine {state_name}",
             error=TurnTimeoutError(f"the turn did not finish within {timeout}s"),
             request_id=request_id,

@@ -23,15 +23,15 @@ class CaptureMode(StrEnum):
 @dataclass
 class ReadingSession:
     """One object for the whole run, owned by the state machine (it survives every transition and
-    every fall-back). The cursor `last_sentence` is the sentence to restart from: READING moves it
-    to the sentence it is speaking, an interruption of READING sets it to the sentence at the
-    speaker, and nothing else ever changes it. It lives in memory only."""
+    every fall-back). The cursor `last_sentence` is the sentence to restart from: a new submission
+    resets it, READING moves it to the sentence it is speaking, an interruption of READING or
+    RESUMING sets it to the sentence at the speaker, and nothing else changes it. It lives in
+    memory only."""
 
     run_mode: RunMode
     capture_mode: CaptureMode
     book: Book | None = None
     last_sentence: int = 0
-    question: str | None = None
     submitted: bool = False  # a reading was started in this run
     exit_code: int = EXIT_OK
 
@@ -40,18 +40,15 @@ class ReadingSession:
         counts as failed."""
         self.book = None
         self.last_sentence = 0
-        self.question = None
         self.submitted = True
         self.exit_code = EXIT_FAILED
 
     def end(self, *, failed: bool = False) -> None:
         """The reading is over: the book ended, the user stopped it, or it failed."""
-        self.question = None
         self.exit_code = EXIT_FAILED if failed else EXIT_OK
 
     def quit(self, *, interrupted: bool) -> None:
         """The user ends the program: a normal quit is a success, whatever was going on."""
-        self.question = None
         self.exit_code = EXIT_INTERRUPTED if interrupted else EXIT_OK
 
     @property

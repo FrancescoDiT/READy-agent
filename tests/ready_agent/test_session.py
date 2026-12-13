@@ -19,9 +19,9 @@ class SessionTests(unittest.TestCase):
 
     def test_begin_forgets_the_previous_reading_and_counts_as_failed_until_it_ends(self) -> None:
         s = session()
-        s.book, s.last_sentence, s.question = BOOK, 3, "why?"
+        s.book, s.last_sentence = BOOK, 3
         s.begin()
-        self.assertEqual((s.book, s.last_sentence, s.question), (None, 0, None))
+        self.assertEqual((s.book, s.last_sentence), (None, 0))
         self.assertEqual(s.exit_code, EXIT_FAILED)
         s.end()
         self.assertEqual(s.exit_code, EXIT_OK)

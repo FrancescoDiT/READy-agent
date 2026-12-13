@@ -1,6 +1,7 @@
 """Settings read from the environment, and the checks that run before anything starts."""
 
 import unittest
+from dataclasses import fields
 from pathlib import Path
 from typing import Final
 
@@ -28,11 +29,16 @@ class DefaultTests(unittest.TestCase):
     def test_the_key_is_checked_but_never_kept(self) -> None:
         s = from_env()
         self.assertNotIn(KEY, repr(s))
+        self.assertNotIn(KEY, [str(getattr(s, f.name)) for f in fields(s)])
 
-    def test_the_cache_follows_xdg(self) -> None:
+    def test_the_cache_follows_xdg_and_the_given_home(self) -> None:
+        self.assertEqual(from_env().cache_dir, Path("/home/reader/.cache/ready-agent"))
         self.assertEqual(default_cache_dir({"XDG_CACHE_HOME": "/tmp/c"}), Path("/tmp/c/ready-agent"))
         self.assertEqual(from_env(XDG_CACHE_HOME="/tmp/c").cache_dir, Path("/tmp/c/ready-agent"))
         self.assertEqual(from_env(READY_CACHE_DIR="/srv/r").cache_dir, Path("/srv/r"))
+
+    def test_a_relative_xdg_cache_home_is_ignored(self) -> None:
+        self.assertEqual(from_env(XDG_CACHE_HOME="rel/cache").cache_dir, Path("/home/reader/.cache/ready-agent"))
 
 
 class ParsingTests(unittest.TestCase):
@@ -56,7 +62,19 @@ class ParsingTests(unittest.TestCase):
     def test_values_are_trimmed_and_paths_expanded(self) -> None:
         s = from_env(READY_TOP_K=" 3 ", READY_CACHE_DIR="~/cache")
         self.assertEqual(s.top_k, 3)
-        self.assertFalse(str(s.cache_dir).startswith("~"))
+        self.assertEqual(s.cache_dir, Path("/home/reader/cache"))
+
+    def test_the_cache_dir_must_be_absolute_and_not_empty(self) -> None:
+        for value in ("", "  ", "cache", "./cache", "~someone/cache"):
+            with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "READY_CACHE_DIR"):
+                from_env(READY_CACHE_DIR=value)
+
+    def test_settings_built_in_code_are_checked_by_their_declared_types(self) -> None:
+        cases = {"max_file_mb": 0, "preroll_s": -5, "top_k": True, "speed": "1", "cache_dir": Path("rel")}
+        for name, value in cases.items():
+            with self.subTest(name=name), self.assertRaises(ConfigError):
+                Settings(**{name: value})  # ty: ignore[invalid-argument-type]
+        self.assertEqual(Settings(speed=1).speed, 1)  # a whole number is a valid float
 
     def test_unparsable_values_name_their_variable(self) -> None:
         for variable, value in (("READY_TOP_K", "four"), ("READY_SPEED", "fast"), ("READY_CAPTURE_MODE", "loud")):
@@ -94,13 +112,24 @@ class OpenAIEnvironmentTests(unittest.TestCase):
 
     def test_the_key_never_travels_in_clear_text(self) -> None:
         allowed = ("https://api.openai.com/v1", "http://localhost:8080/v1", "http://127.0.0.1:9000", "http://[::1]:1")
-        refused = ("http://example.com/v1", "http://10.0.0.2/v1", "ftp://example.com", "https://", "api.openai.com")
+        refused = (
+            "http://example.com/v1",
+            "http://10.0.0.2/v1",
+            "ftp://example.com",
+            "https://",
+            "api.openai.com",
+            "http://[::1",
+            "http://[::1]evil.com",
+            "http://localhost:abc",
+            "https://user:secret@example.com:99999",
+        )
         for url in allowed:
             with self.subTest(url=url):
                 check_openai_env({"OPENAI_API_KEY": KEY, "OPENAI_BASE_URL": url})
         for url in refused:
-            with self.subTest(url=url), self.assertRaisesRegex(ConfigError, "OPENAI_BASE_URL"):
+            with self.subTest(url=url), self.assertRaisesRegex(ConfigError, "OPENAI_BASE_URL") as raised:
                 check_openai_env({"OPENAI_API_KEY": KEY, "OPENAI_BASE_URL": url})
+            self.assertNotIn("secret", str(raised.exception))
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ from ready_agent.messages import (
     SpeakAnswerCmd,
     SpeakPromptCmd,
     SpeakSentenceCmd,
+    StopCaptureCmd,
     Stopped,
     StopRequested,
     StopTTSCmd,
@@ -97,9 +98,17 @@ class FsmTestCase(BusTestCase):
         return self.last(kind).request_id
 
     async def send(self, *messages: BusMessage) -> None:
+        """Publish each message once the previous one is fully handled."""
         for msg in messages:
             await self.bus.publish(msg)
             await self.settle()
+
+    async def burst(self, *messages: BusMessage) -> None:
+        """Publish the messages together, as workers racing each other would: the bus then
+        delivers them by priority, so a HIGH one overtakes the NORMAL ones queued before it."""
+        for msg in messages:
+            await self.bus.publish(msg)
+        await self.settle()
 
     def errors(self) -> list[ErrorMessage]:
         return self.of(ErrorMessage)
@@ -128,11 +137,14 @@ class FsmTestCase(BusTestCase):
         await self.send(MarkdownReady(book=book, request_id=self.rid(ConvertDocCmd)))
         await self.send(ChunksIndexed(sentence_count=len(book), chunk_count=1, request_id=self.rid(IngestCmd)))
 
-    async def to_listening(self, *, at: int = 1, book: Book = BOOK) -> None:
+    async def to_listening(self, *, at: int = 1, book: Book = BOOK, stopped: bool = True) -> None:
+        """Barge in while sentence `at` plays; the speaker reports it stopped there (`stopped`)."""
         await self.to_reading(book)
         for index in range(at):
             await self.send(SentencePlayed(index=index, request_id=self.rid(SpeakSentenceCmd)))
         await self.send(BargeInDetected())
+        if stopped:
+            await self.send(Stopped(last_sentence=at, request_id=self.rid(StopTTSCmd)))
 
     async def to_thinking(self) -> None:
         await self.to_listening()
@@ -278,7 +290,7 @@ class ReadingTests(FsmTestCase):
             ErrorMessage(source="SpeakerWorker", error=RuntimeError("no device"), request_id=self.rid(SpeakSentenceCmd))
         )
         self.assert_reading_over(exit_code=EXIT_FAILED)
-        self.assertIsNone(self.last(StopTTSCmd).cancels)
+        self.assertEqual(self.last(StopTTSCmd).cancels, self.rid(SpeakSentenceCmd))
         self.assertEqual(self.last(NotifyErrorCmd).message, "Reading stopped: no device")
 
 
@@ -304,11 +316,23 @@ class ReadingTimerTests(FsmTestCase):
 
 class ListeningTests(FsmTestCase):
     async def test_the_speaker_position_becomes_the_cursor(self) -> None:
-        await self.to_listening(at=1)
+        await self.to_listening(at=1, stopped=False)
         await self.send(Stopped(last_sentence=2, request_id=self.rid(StopTTSCmd)))
         self.assertEqual(self.session.last_sentence, 2)
+
+    async def test_nothing_playing_leaves_the_cursor_where_it_was(self) -> None:
+        await self.to_listening(at=1, stopped=False)
         await self.send(Stopped(last_sentence=None, request_id=self.rid(StopTTSCmd)))
-        self.assertEqual(self.session.last_sentence, 2)  # nothing was playing: the cursor stays
+        self.assertEqual(self.session.last_sentence, 1)
+
+    async def test_what_is_heard_waits_for_the_speaker_to_report_the_cursor(self) -> None:
+        await self.to_listening(at=1, stopped=False)
+        await self.send(TranscriptReady(text=QUESTION, request_id=self.rid(CaptureUtteranceCmd)))
+        self.assertEqual(self.state, "LISTENING_Q")
+        self.assertEqual(self.last(ShowTranscriptCmd).text, QUESTION)  # shown at once
+        await self.send(Stopped(last_sentence=2, request_id=self.rid(StopTTSCmd)))
+        self.assertEqual(self.state, "THINKING")
+        self.assertEqual(self.last(QueryRAGCmd).last_sentence, 2)
 
     async def test_the_utterance_is_transcribed(self) -> None:
         await self.to_listening()
@@ -324,7 +348,6 @@ class ListeningTests(FsmTestCase):
         self.assertEqual((shown.text, shown.understood), (QUESTION, Understood.QUESTION))
         query = self.last(QueryRAGCmd)
         self.assertEqual((query.text, query.last_sentence), (QUESTION, 1))
-        self.assertEqual(self.session.question, QUESTION)
 
     async def test_stop_said_as_the_question_ends_the_reading(self) -> None:
         await self.to_listening()
@@ -349,12 +372,52 @@ class ListeningTests(FsmTestCase):
         self.assertEqual(self.state, "RESUMING")
         self.assertEqual(self.last(NotifyErrorCmd).message, "Could not hear the question: no microphone")
 
-    async def test_a_question_after_the_last_word_ends_the_reading(self) -> None:
-        await self.to_listening(at=3)
+    async def test_silence_after_the_last_word_ends_the_reading(self) -> None:
+        await self.to_listening(at=3, stopped=False)
         await self.send(Stopped(last_sentence=4, request_id=self.rid(StopTTSCmd)))  # between sentences, at the end
         await self.send(EmptyTranscript(request_id=self.rid(CaptureUtteranceCmd)))
         self.assert_reading_over()
         self.assertEqual(self.count(ResumeFromCmd), 0)
+
+    async def test_a_question_after_the_last_word_is_answered_then_the_reading_ends(self) -> None:
+        await self.to_listening(at=3, stopped=False)
+        await self.send(Stopped(last_sentence=4, request_id=self.rid(StopTTSCmd)))
+        await self.send(TranscriptReady(text=QUESTION, request_id=self.rid(CaptureUtteranceCmd)))
+        self.assertEqual(self.last(QueryRAGCmd).last_sentence, 4)
+        await self.send(ChunksRetrieved(top_k=PASSAGE, request_id=self.rid(QueryRAGCmd)))
+        self.assertEqual(self.last(GenerateAnswerCmd).passage, "Two. Three. Four.")
+        await self.send(AnswerReady(answer="Four.", request_id=self.rid(GenerateAnswerCmd)))
+        await self.send(AnswerFinished(request_id=self.rid(SpeakAnswerCmd)))
+        await self.send(ContinueRequested())
+        self.assert_reading_over()
+        self.assertEqual(self.count(ResumeFromCmd), 0)
+
+    async def test_noise_is_not_a_question(self) -> None:
+        await self.to_listening(at=1)
+        await self.send(TranscriptReady(text=" ... ", request_id=self.rid(CaptureUtteranceCmd)))
+        self.assertEqual(self.state, "RESUMING")
+        self.assertEqual(self.count(ShowTranscriptCmd), 0)
+
+    async def test_a_speaker_that_cannot_stop_is_reported_and_the_question_still_heard(self) -> None:
+        await self.to_listening(at=1, stopped=False)
+        turn = self.rid(CaptureUtteranceCmd)
+        await self.send(
+            ErrorMessage(source="SpeakerWorker", error=RuntimeError("closed"), trigger=StopTTSCmd, request_id=turn)
+        )
+        self.assertEqual(self.state, "LISTENING_Q")
+        self.assertEqual(self.last(NotifyErrorCmd).message, "Could not stop the reading: closed")
+        await self.send(TranscriptReady(text=QUESTION, request_id=turn))
+        self.assertEqual(self.state, "THINKING")
+
+    async def test_stop_while_listening_frees_the_microphone(self) -> None:
+        await self.to_listening(at=1)
+        await self.send(StopRequested())
+        self.assert_reading_over()
+        self.assertEqual(self.rid(StopCaptureCmd), self.rid(CaptureUtteranceCmd))
+
+    async def test_a_finished_capture_is_not_stopped(self) -> None:
+        await self.to_thinking()
+        self.assertEqual(self.count(StopCaptureCmd), 0)
 
     async def test_late_results_of_the_narration_are_ignored(self) -> None:
         await self.to_listening(at=1)
@@ -483,15 +546,71 @@ class ConfirmingTests(FsmTestCase):
         await self.to_confirming()
         await self.send(PromptSpoken(request_id=self.rid(SpeakPromptCmd)))
         captures = self.count(CaptureUtteranceCmd)
+        turn = self.rid(SpeakPromptCmd)
         for _ in range(MAX_VOICE_FAILURES + 2):
             await self.send(
-                ErrorMessage(source="UtteranceWorker", error=OSError("mic"), request_id=self.rid(SpeakPromptCmd))
+                ErrorMessage(source="Utterance", error=OSError("mic"), trigger=CaptureUtteranceCmd, request_id=turn)
             )
         self.assertEqual(self.state, "CONFIRMING")
         self.assertEqual(self.count(CaptureUtteranceCmd), captures + MAX_VOICE_FAILURES)
         self.assertIn("press Enter", self.last(NotifyErrorCmd).message)
+        self.assertEqual(self.count(StopCaptureCmd), 0)  # every failed capture had ended
         await self.send(ContinueRequested())
         self.assertEqual(self.state, "RESUMING")
+
+    async def test_a_stuck_capture_is_ended_before_listening_again(self) -> None:
+        await self.to_confirming()
+        turn = self.rid(SpeakPromptCmd)
+        await self.send(PromptSpoken(request_id=turn))
+        await self.send(ErrorMessage(source="StateMachine", error=TurnTimeoutError("stuck"), request_id=turn))
+        self.assertEqual(self.rid(StopCaptureCmd), turn)
+        self.assertEqual(self.count(CaptureUtteranceCmd), 3)
+
+    async def test_noise_listens_again(self) -> None:
+        await self.to_confirming()
+        await self.send(PromptSpoken(request_id=self.rid(SpeakPromptCmd)))
+        await self.reply("?!")
+        self.assertEqual(self.state, "CONFIRMING")
+        self.assertEqual(self.count(CaptureUtteranceCmd), 3)
+        self.assertEqual(self.count(ShowTranscriptCmd), 1)  # only the question's
+
+    async def test_enter_during_the_reply_frees_the_microphone(self) -> None:
+        await self.to_confirming()
+        turn = self.rid(SpeakPromptCmd)
+        await self.send(PromptSpoken(request_id=turn))
+        stops = self.count(StopTTSCmd)
+        await self.send(ContinueRequested())
+        self.assertEqual(self.state, "RESUMING")
+        self.assertEqual(self.rid(StopCaptureCmd), turn)
+        self.assertEqual(self.count(StopTTSCmd), stops)  # the prompt had ended
+
+    async def test_enter_during_the_prompt_silences_it(self) -> None:
+        await self.to_confirming()
+        turn = self.rid(SpeakPromptCmd)
+        await self.send(ContinueRequested())
+        self.assertEqual(self.state, "RESUMING")
+        self.assertEqual(self.last(StopTTSCmd).cancels, turn)
+        self.assertEqual(self.count(StopCaptureCmd), 0)
+
+    async def test_an_answer_that_cannot_be_stopped_is_reported(self) -> None:
+        await self.to_answering()
+        await self.send(BargeInDetected())
+        turn = self.rid(CaptureUtteranceCmd)
+        await self.send(
+            ErrorMessage(source="SpeakerWorker", error=RuntimeError("stuck"), trigger=StopTTSCmd, request_id=turn)
+        )
+        self.assertEqual(self.state, "CONFIRMING")
+        self.assertEqual(self.last(NotifyErrorCmd).message, "Could not stop the answer: stuck")
+        self.assertEqual(self.count(CaptureUtteranceCmd), 2)  # the capture in flight goes on
+
+    async def test_a_prompt_that_cannot_be_spoken_still_listens(self) -> None:
+        await self.to_confirming()
+        turn = self.rid(SpeakPromptCmd)
+        await self.send(
+            ErrorMessage(source="SpeakerWorker", error=RuntimeError("busy"), trigger=SpeakPromptCmd, request_id=turn)
+        )
+        self.assertEqual(self.rid(CaptureUtteranceCmd), turn)
+        self.assertEqual(self.last(NotifyErrorCmd).message, "Could not ask aloud: busy")
 
 
 class ResumingTests(FsmTestCase):
@@ -512,6 +631,13 @@ class ResumingTests(FsmTestCase):
         await self.send(PlaybackResumed(index=3, request_id=self.rid(ResumeFromCmd)))
         self.assertEqual(self.state, "RESUMING")
 
+    async def test_a_barge_in_interrupts_the_resumed_sentence(self) -> None:
+        await self.to_resuming()
+        turn = self.rid(ResumeFromCmd)
+        await self.send(BargeInDetected())
+        self.assertEqual(self.state, "LISTENING_Q")
+        self.assertEqual(self.last(StopTTSCmd).cancels, turn)
+
     async def test_a_failed_resume_ends_the_reading_as_failed(self) -> None:
         await self.to_resuming()
         await self.send(
@@ -530,7 +656,8 @@ class StopAndQuitTests(FsmTestCase):
                 await self.send(StopRequested())
                 self.assert_reading_over()
                 self.assertEqual(self.count(StopTTSCmd), stops + 1)
-                self.assertIsNone(self.last(StopTTSCmd).cancels)
+                silence = self.last(StopTTSCmd)
+                self.assertEqual(silence.cancels, silence.request_id)  # the state's own playback
 
     async def test_quit_ends_the_run_from_every_state(self) -> None:
         for state in ("IDLE", *ACTIVE_STATES):
@@ -542,7 +669,8 @@ class StopAndQuitTests(FsmTestCase):
                 self.assertEqual(self.state, "FINAL")
                 self.assertEqual(self.fsm.exit_code, EXIT_OK)
                 if state != "IDLE":
-                    self.assertIsNone(self.last(StopTTSCmd).cancels)
+                    silence = self.last(StopTTSCmd)
+                    self.assertEqual(silence.cancels, silence.request_id)
 
     async def test_an_interrupted_run_exits_with_130(self) -> None:
         await self.to_reading()
@@ -554,6 +682,54 @@ class StopAndQuitTests(FsmTestCase):
         self.assertEqual(self.fsm.exit_code, EXIT_OK)  # the first quit decides
         self.assertFalse(self.errors())
         self.assertEqual(self.transitions(), [(None, "IDLE"), ("IDLE", "FINAL")])
+
+
+class PriorityRaceTests(FsmTestCase):
+    """Orders the [PRIO] lane makes possible: a HIGH message overtakes NORMAL ones queued before it."""
+
+    async def test_a_barge_in_over_the_last_sentence_ends_the_reading_after_silence(self) -> None:
+        for stopped_first in (True, False):
+            with self.subTest(stopped_first=stopped_first):
+                await self.restart()
+                await self.to_reading()
+                turn = self.rid(SpeakSentenceCmd)
+                for index in range(3):
+                    await self.send(SentencePlayed(index=index, request_id=turn))
+                await self.burst(SentencePlayed(index=3, request_id=turn), BargeInDetected())
+                self.assertEqual(self.state, "LISTENING_Q")  # SentencePlayed(3) arrived too late
+                self.assertEqual(self.session.last_sentence, 3)
+                stopped = Stopped(last_sentence=4, request_id=self.rid(StopTTSCmd))
+                silence = EmptyTranscript(request_id=self.rid(CaptureUtteranceCmd))
+                await self.burst(*((stopped, silence) if stopped_first else (silence, stopped)))
+                self.assert_reading_over()
+                self.assertEqual(self.count(ResumeFromCmd), 0)
+
+    async def test_a_failed_capture_overtaking_the_speaker_keeps_its_cursor(self) -> None:
+        await self.to_listening(at=1, stopped=False)
+        turn = self.rid(CaptureUtteranceCmd)
+        failure = ErrorMessage(source="Utterance", error=OSError("mic"), trigger=CaptureUtteranceCmd, request_id=turn)
+        await self.burst(Stopped(last_sentence=2, request_id=turn), failure)  # the HIGH failure comes first
+        self.assertEqual(self.state, "RESUMING")
+        self.assertEqual(self.last(ResumeFromCmd).index, 2)
+
+    async def test_a_barge_in_overtaking_the_resume_interrupts_it(self) -> None:
+        await self.to_resuming()
+        turn = self.rid(ResumeFromCmd)
+        await self.burst(PlaybackResumed(index=1, request_id=turn), BargeInDetected())
+        self.assertEqual(self.state, "LISTENING_Q")
+        self.assertEqual(self.last(StopTTSCmd).cancels, turn)
+
+
+class ListeningTimeoutTests(FsmTestCase):
+    turn_timeout = 0.2
+
+    async def test_a_silent_speaker_does_not_hold_the_question_back(self) -> None:
+        await self.to_listening(at=1, stopped=False)
+        await self.send(TranscriptReady(text=QUESTION, request_id=self.rid(CaptureUtteranceCmd)))
+        await asyncio.sleep(0.3)
+        await self.settle()
+        self.assertEqual(self.state, "THINKING")
+        self.assertEqual(self.last(QueryRAGCmd).last_sentence, 1)
 
 
 class CommandLineRunTests(FsmTestCase):

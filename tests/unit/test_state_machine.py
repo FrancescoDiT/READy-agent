@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from base_agent.agent import CommandNotAllowedError, MachineState, StateMachine, TurnTimeoutError
-from base_agent.bus import AgentCommand, ErrorMessage, on
+from base_agent.agent.state_machine import _TurnDeadline  # the machine's own deadline report
+from base_agent.bus import AgentCommand, ErrorMessage, Outbox, on
 from base_agent.runtime import attach
+from base_agent.workers import ReactiveWorker
 from tests.support import (
     Ask,
     BusTestCase,
@@ -113,6 +115,15 @@ class TurnTests(ProbeAgentTestCase):
 
 
 class StartTests(AgentTestCase):
+    async def test_a_failure_report_before_start_does_not_start_the_agent(self) -> None:
+        agent = self.machine()
+        await self.bus.publish(ErrorMessage(source="Worker.start", error=RuntimeError("no device")))
+        await self.settle()
+        self.assertEqual(self.transitions(), [])
+        await agent.start()
+        await self.settle()
+        self.assertEqual(self.transitions(), [(None, "REST")])
+
     async def test_a_message_before_start_enters_the_initial_state_once(self) -> None:
         agent = self.machine()
         await self.ask("early")  # reaches the machine before start()
@@ -209,6 +220,81 @@ class StateFailureTests(AgentTestCase):
         self.assertEqual(error.request_id, self.worker.calls[0].request_id)
         self.assertEqual(agent.state_name, "REST")
         self.assertEqual(self.transitions()[-1], ("BUSY", "REST"))
+
+    async def test_a_failing_handler_of_a_turn_state_lets_the_state_decide(self) -> None:
+        class Recovered(MachineState[Journal]):
+            name = "RECOVERED"
+
+        class Faulty(BusyState):
+            @on(Done)
+            async def _done(self, msg: Done) -> MachineState[Journal]:
+                raise RuntimeError("bug in the handler")
+
+            @on(ErrorMessage)
+            async def _failed(self, msg: ErrorMessage) -> MachineState[Journal]:
+                self.context.record(f"recovered from {msg.error}")
+                return Recovered(self.machine)
+
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
+                return Faulty(self.machine, query=msg.query)
+
+        journal = Journal()
+        agent = StateMachine(self.bus, journal, initial=Entry)
+        await agent.start()
+        await self.ask("q")
+        self.assertEqual(agent.state_name, "RECOVERED")
+        self.assertEqual(journal.answers, ["recovered from bug in the handler"])
+        (error,) = self.of(ErrorMessage)
+        self.assertEqual((error.source, error.trigger), ("StateMachine BUSY", Done))
+
+    async def test_a_failing_error_handler_falls_back_to_the_initial_state(self) -> None:
+        class Hopeless(BusyState):
+            @on(Done)
+            async def _done(self, msg: Done) -> MachineState[Journal]:
+                raise RuntimeError("first")
+
+            @on(ErrorMessage)
+            async def _failed(self, msg: ErrorMessage) -> MachineState[Journal]:
+                raise RuntimeError("second")
+
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
+                return Hopeless(self.machine, query=msg.query)
+
+        agent = StateMachine(self.bus, Journal(), initial=Entry)
+        await agent.start()
+        await self.ask("q")
+        self.assertEqual(agent.state_name, "REST")
+        self.assertEqual([str(m.error) for m in self.of(ErrorMessage)], ["first", "second"])
+        self.assertEqual(self.transitions()[-1], ("BUSY", "REST"))
+
+    async def test_a_failing_on_enter_of_a_turn_state_reaches_its_error_handler(self) -> None:
+        class Recovered(MachineState[Journal]):
+            name = "RECOVERED"
+
+        class Unready(BusyState):
+            async def on_enter(self) -> None:
+                raise RuntimeError("cannot enter")
+
+            @on(ErrorMessage)
+            async def _failed(self, msg: ErrorMessage) -> MachineState[Journal]:
+                return Recovered(self.machine)
+
+        class Entry(RestState):
+            @on(Ask)
+            async def _ask(self, msg: Ask) -> MachineState[Journal]:
+                return Unready(self.machine, query=msg.query)
+
+        agent = StateMachine(self.bus, Journal(), initial=Entry)
+        await agent.start()
+        await self.ask("q")
+        self.assertEqual(agent.state_name, "RECOVERED")
+        (error,) = self.of(ErrorMessage)
+        self.assertEqual(error.source, "StateMachine REST -> BUSY")
+        self.assertEqual(self.worker.calls, [])
 
     async def test_a_failing_on_enter_falls_back_to_the_initial_state(self) -> None:
         class Broken(MachineState[Journal]):
@@ -414,7 +500,7 @@ class TurnTimeoutTests(AgentTestCase):
         await agent.start()
         request_id = await self.ask_and_hold("q")
         # e.g. a deadline that fired, then was superseded by a re-arm before it was handled
-        stale = ErrorMessage(source="StateMachine BUSY", error=TurnTimeoutError("stale"), request_id=request_id)
+        stale = _TurnDeadline(source="StateMachine BUSY", error=TurnTimeoutError("stale"), request_id=request_id)
         await self.bus.publish(stale)
         await self.quiet()
         self.assertEqual(agent.state_name, "BUSY")
@@ -425,6 +511,27 @@ class TurnTimeoutTests(AgentTestCase):
         for bad in (0, -1, float("nan"), float("inf")):
             with self.subTest(bad), self.assertRaises(ValueError):
                 self.machine(turn_timeout=bad)
+
+
+class TimingOutWorker(ReactiveWorker):
+    """Fails every Work with the machine's own exception type."""
+
+    @on(Work)
+    async def _reply(self, msg: Work, out: Outbox) -> None:
+        raise TurnTimeoutError("the worker's own deadline")
+
+
+class WorkerTimeoutTests(BusTestCase):
+    async def test_a_worker_failing_with_a_turn_timeout_error_ends_the_turn(self) -> None:
+        attach(self.bus, TimingOutWorker())
+        self.run_bus()
+        agent = self.machine()
+        await agent.start()
+        await self.bus.publish(Ask(query="q"))
+        await self.settle()
+        self.assertEqual(agent.state_name, "REST")
+        (error,) = self.of(ErrorMessage)
+        self.assertEqual(str(error.error), "the worker's own deadline")
 
 
 class FinishTests(AgentTestCase):

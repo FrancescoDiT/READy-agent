@@ -67,13 +67,18 @@ class ActiveState(ReadyState):
     def __init__(self, machine: ReadyMachine, *, request_id: str | None = None) -> None:
         super().__init__(machine)
         self._request_id = request_id if request_id is not None else str(uuid4())
+        self._silenced = False
 
     @property
     def request_id(self) -> str:
         return self._request_id
 
     async def silence(self) -> None:
-        await self.send(StopTTSCmd(cancels=None, request_id=self._request_id))
+        """Stop this turn's playback, including what it ordered that has not started yet. A
+        playback of an earlier turn was already stopped by name when this turn interrupted it."""
+        if not self._silenced:
+            self._silenced = True
+            await self.send(StopTTSCmd(cancels=self._request_id, request_id=self._request_id))
 
     async def end_reading(self, *, failed: bool = False, error: str | None = None) -> MachineState[ReadingSession]:
         """Back to IDLE: the reading is over (finished, stopped or failed)."""

@@ -107,7 +107,8 @@ class FlowTests(FlowTestCase):
         interrupt.set()
         self.assertEqual(await run, EXIT_INTERRUPTED)
         self.assertLess(len(self.speaker.spoken), 1000)
-        self.assertIsNone(self.speaker.stops[-1].cancels)
+        last_stop = self.speaker.stops[-1]
+        self.assertEqual(last_stop.cancels, last_stop.request_id)  # the reading silenced its own turn
 
 
 if __name__ == "__main__":

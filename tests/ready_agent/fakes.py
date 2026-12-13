@@ -32,6 +32,7 @@ from ready_agent.messages import (
     SpeakAnswerCmd,
     SpeakPromptCmd,
     SpeakSentenceCmd,
+    StopCaptureCmd,
     Stopped,
     StopTTSCmd,
     TranscribeCmd,
@@ -109,14 +110,14 @@ class FakeSpeaker(ReactiveWorker):
         self.prompts: list[str] = []
         self.stops: list[StopTTSCmd] = []
         self._barge_in_at = set(barge_in_at)
-        self._playing: int | None = None
+        self._playing: tuple[str, int] | None = None  # (turn, sentence) still "playing"
 
     @on(SpeakSentenceCmd)
     async def _speak(self, msg: SpeakSentenceCmd, out: Outbox) -> None:
         self.spoken.append(msg.index)
         if msg.index in self._barge_in_at:
             self._barge_in_at.discard(msg.index)
-            self._playing = msg.index
+            self._playing = (msg.request_id, msg.index)
             await out.publish(BargeInDetected())
             return
         await out.publish(SentencePlayed(index=msg.index, request_id=msg.request_id))
@@ -140,8 +141,10 @@ class FakeSpeaker(ReactiveWorker):
     @on(StopTTSCmd)
     async def _stop(self, msg: StopTTSCmd, out: Outbox) -> None:
         self.stops.append(msg)
-        playing, self._playing = self._playing, None
-        await out.publish(Stopped(last_sentence=playing, request_id=msg.request_id))
+        stopped = None
+        if self._playing is not None and self._playing[0] == msg.cancels:
+            stopped, self._playing = self._playing[1], None
+        await out.publish(Stopped(last_sentence=stopped, request_id=msg.request_id))
 
 
 class FakeEars(ReactiveWorker):
@@ -151,6 +154,7 @@ class FakeEars(ReactiveWorker):
     def __init__(self, script: Iterable[str]) -> None:
         self.script = list(script)
         self.heard: list[str] = []
+        self.stopped: list[str] = []  # the turns whose capture was ended early
 
     @on(CaptureUtteranceCmd)
     async def _capture(self, msg: CaptureUtteranceCmd, out: Outbox) -> None:
@@ -161,6 +165,10 @@ class FakeEars(ReactiveWorker):
             await out.publish(EmptyTranscript(request_id=msg.request_id))
             return
         await out.publish(UtteranceCaptured(audio=said.encode(), sample_rate=SAMPLE_RATE, request_id=msg.request_id))
+
+    @on(StopCaptureCmd)
+    async def _stop(self, msg: StopCaptureCmd, out: Outbox) -> None:
+        self.stopped.append(msg.request_id)
 
     @on(TranscribeCmd)
     async def _transcribe(self, msg: TranscribeCmd, out: Outbox) -> None:

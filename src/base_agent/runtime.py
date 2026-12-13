@@ -58,8 +58,8 @@ class AgentRuntime:
     before any input arrives), starts the machine and runs every active worker until one of these
     happens: a state calls machine.finish(code), every active worker has returned, or one has
     failed (its failure is reported as an ErrorMessage). The other active workers are then
-    cancelled, the work in flight may finish for at most `shutdown_timeout` seconds, and every
-    started worker's stop() runs, in reverse order."""
+    cancelled, the work in flight may finish for at most `shutdown_timeout` seconds (what is
+    left is cancelled), and every started worker's stop() runs, in reverse order."""
 
     def __init__(
         self,
@@ -85,22 +85,28 @@ class AgentRuntime:
         return self._machine
 
     async def run(self) -> int:
-        """The exit code: the one given to machine.finish(), else EXIT_OK when the active workers
-        returned and EXIT_FAILED when a worker failed (the failure is already on the bus)."""
+        """The exit code: the one given to machine.finish() (also while the work in flight
+        finishes), else EXIT_OK when the active workers returned and EXIT_FAILED when a worker
+        failed (the failure is already on the bus). Cancelling run() shuts the agent down the same
+        way: active workers first, then the work in flight, then every stop()."""
         bus_task = asyncio.create_task(self._bus.run(), name="event-bus")
         started: list[Worker] = []
         try:
-            if await self._start_workers(started):
-                await self._machine.start()
-                code = await self._run_until_done()
-            else:
-                code = EXIT_FAILED
+            if not await self._start_workers(started):
+                await self._drain()  # deliver the start failure to the observers
+                return EXIT_FAILED
+            await self._machine.start()
+            code = await self._run_until_done()
             await self._drain()
-            return code
+            machine_code = self._machine.exit_code
+            return code if machine_code is None else machine_code
         finally:
-            await self._stop_workers(started)
-            bus_task.cancel()
-            await asyncio.gather(bus_task, return_exceptions=True)
+            try:
+                # cancel what the drain abandoned before stop() releases what it may still use
+                bus_task.cancel()
+                await asyncio.gather(bus_task, return_exceptions=True)
+            finally:
+                await self._stop_workers(started)
 
     async def _start_workers(self, started: list[Worker]) -> bool:
         for worker in (*self._reactive, *self._active):
@@ -113,23 +119,31 @@ class AgentRuntime:
         return True
 
     async def _stop_workers(self, started: list[Worker]) -> None:
-        # the bus is shutting down: stop failures are logged, and never prevent the other stops
+        # the bus is down: stop failures are logged, and never prevent the other stops. A
+        # cancellation does not either (they release devices): it is raised again at the end.
+        cancelled = False
         for worker in reversed(started):
             try:
                 await worker.stop()
+            except asyncio.CancelledError:
+                cancelled = True
             except Exception as exc:  # noqa: BLE001 - logged, the other workers still stop
                 _log.error("%s.stop failed: %r", type(worker).__qualname__, exc)
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _run_until_done(self) -> int:
         finished = asyncio.create_task(self._machine.wait_finished(), name="machine-finished")
         workers = asyncio.create_task(self._run_active_workers(), name="active-workers")
-        await asyncio.wait({finished, workers}, return_when=asyncio.FIRST_COMPLETED)
-        if finished.done():
-            workers.cancel()
-            await asyncio.gather(workers, return_exceptions=True)
+        try:
+            await asyncio.wait({finished, workers}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # also when run() is cancelled: no active worker outlives this call
+            for task in (finished, workers):
+                task.cancel()
+            await asyncio.gather(finished, workers, return_exceptions=True)
+        if not finished.cancelled():
             return finished.result()
-        finished.cancel()
-        await asyncio.gather(finished, return_exceptions=True)
         return EXIT_OK if workers.result() else EXIT_FAILED
 
     async def _run_active_workers(self) -> bool:

@@ -46,11 +46,17 @@ _NO: Final = frozenset(
 )
 _STOP: Final = frozenset({"stop", "stop reading", "stop please", "please stop"})
 _NOT_WORD: Final = re.compile(r"[^\w' ]+")
+_LETTER_OR_DIGIT: Final = re.compile(r"[^\W_]")
 
 
 def normalize(text: str) -> str:
     """Lower case, punctuation dropped (apostrophes kept), single spaces."""
     return " ".join(_NOT_WORD.sub(" ", text.lower().replace("\N{RIGHT SINGLE QUOTATION MARK}", "'")).split())
+
+
+def has_words(text: str) -> bool:
+    """False for a transcript of silence or noise: empty, punctuation or symbols only."""
+    return _LETTER_OR_DIGIT.search(text) is not None
 
 
 def understand_reply(text: str) -> Understood:

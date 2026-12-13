@@ -30,7 +30,6 @@ class ThinkingState(ActiveState):
         self._question = question
 
     async def on_enter(self) -> None:
-        self.context.question = self._question
         await self.send(
             QueryRAGCmd(text=self._question, last_sentence=self.context.last_sentence, request_id=self.request_id)
         )

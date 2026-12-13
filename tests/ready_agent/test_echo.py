@@ -1,6 +1,7 @@
 """The echo reference shared by the speaker and the listener."""
 
 import threading
+import time
 import unittest
 
 import numpy as np
@@ -49,25 +50,34 @@ class EchoReferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             EchoReference(10).read(-1)
 
-    def test_a_writer_and_a_reader_in_two_threads_lose_nothing(self) -> None:
-        echo = EchoReference(48_000, capacity_s=1.0)
-        total, block = 20_000, 160
+    def test_a_writer_and_a_reader_in_two_threads_keep_the_order(self) -> None:
+        """A smoke test of the two audio threads (under the GIL it cannot prove the lock): a small
+        buffer wraps and overflows many times, and what the reader gets must still be the written
+        samples in order, minus the oldest ones dropped on overflow, ending with the last one."""
+        echo = EchoReference(1_000, capacity_s=0.5)  # 500 samples
+        total, block = 200_000, 160
         received: list[np.ndarray] = []
+        failure: list[BaseException] = []
 
         def write() -> None:
-            for start in range(0, total, block):
-                echo.write(np.arange(start, start + block, dtype=np.float32))
+            try:
+                for start in range(0, total, block):
+                    echo.write(np.arange(start, start + block, dtype=np.float64))  # exact up to 2**24
+            except BaseException as exc:  # noqa: BLE001 - handed to the test thread
+                failure.append(exc)
 
         writer = threading.Thread(target=write)
         writer.start()
-        taken = 0
-        while taken < total:
-            available = len(echo)
-            if available:
+        deadline = time.monotonic() + 10
+        while writer.is_alive() or len(echo):
+            self.assertLess(time.monotonic(), deadline, "the reader never caught up")
+            if available := len(echo):
                 received.append(echo.read(available))
-                taken += available
         writer.join()
-        np.testing.assert_array_equal(np.concatenate(received), np.arange(total, dtype=np.float32))
+        self.assertEqual(failure, [])
+        got = np.concatenate(received)
+        self.assertTrue(np.all(np.diff(got) > 0), "samples were reordered or repeated")
+        self.assertEqual(got[-1], total - 1)
 
 
 if __name__ == "__main__":

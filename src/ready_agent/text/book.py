@@ -45,9 +45,21 @@ class Book:
     sentences: tuple[Sentence, ...]
 
     def __post_init__(self) -> None:
+        doc_ids = {d.doc_id for d in self.documents}
+        if len(doc_ids) != len(self.documents):
+            raise ValueError("two documents share a doc_id")
+        previous: Sentence | None = None
         for position, sentence in enumerate(self.sentences):
             if sentence.index != position:
                 raise ValueError(f"sentence {position} has index {sentence.index}: indexes must follow reading order")
+            if sentence.doc_id not in doc_ids:
+                raise ValueError(f"sentence {position} belongs to an unknown document {sentence.doc_id!r}")
+            if previous is not None and (
+                sentence.block < previous.block
+                or (sentence.block == previous.block and sentence.doc_id != previous.doc_id)
+            ):
+                raise ValueError(f"sentence {position}: blocks must grow in reading order and stay in one document")
+            previous = sentence
 
     def __len__(self) -> int:
         return len(self.sentences)
@@ -59,6 +71,7 @@ class Book:
 
     def next_text(self, index: int) -> str | None:
         """What comes after sentence `index`, for synthesis ahead of time; None at the end."""
+        self[index]  # bounds check
         return self.sentences[index + 1].text if index + 1 < len(self.sentences) else None
 
     def paragraph(self, index: int) -> tuple[Sentence, ...]:
@@ -73,7 +86,10 @@ class Book:
         return self.sentences[start:end]
 
     def passage(self, index: int, *, before: int, after: int) -> str:
-        """The text around sentence `index` (as shown on screen), for the question's context."""
+        """The text around sentence `index` (as shown on screen), for the question's context.
+        `index` may be len(book): the cursor after the book's last word."""
+        if not 0 <= index <= len(self.sentences):
+            raise IndexError(f"cursor {index} is outside the book (0..{len(self.sentences)})")
         start = max(0, index - before)
         end = min(len(self.sentences), index + after + 1)
         return " ".join(s.display for s in self.sentences[start:end])

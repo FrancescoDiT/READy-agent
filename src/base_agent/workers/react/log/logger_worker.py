@@ -45,10 +45,13 @@ class LoggerWorker(ReactiveWorker):
 
     A single reaction to BusMessage receives every message (the bus walks the MRO), and
     singledispatchmethod then picks the renderer registered for the closest class. An agent adds
-    renderers for its own messages in a subclass (one @render.register each); a type without its
-    own renderer falls back to the closest registered ancestor (Event, Command, UiCommand or
-    BusMessage). Every externally sourced text must go through safe()/clip() before it reaches the
-    terminal."""
+    renderers for its own message types in a subclass: a subclass's own `render` (decorated with
+    @singledispatchmethod) registers them and hands every other message to `super().render(msg)`,
+    where a type without a renderer falls back to the closest registered ancestor (Event, Command,
+    UiCommand or BusMessage). The subclass is consulted first, so it should register only its own
+    types: a renderer it registers for a framework kind (say TurnEvent) also takes over that kind's
+    subclasses (Trajectory). Every externally sourced text must go through safe()/clip() before it
+    reaches the terminal."""
 
     def __init__(self, *, stream: TextIO | None = None) -> None:
         self._stream = stream  # None = sys.stdout at print time

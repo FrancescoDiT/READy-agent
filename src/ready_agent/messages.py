@@ -184,10 +184,11 @@ class PromptSpoken(TurnEvent):
 
 @dataclass(frozen=True, slots=True)
 class StopTTSCmd(TurnCommand):
-    """Silence the playback of turn `cancels` (None: whatever is playing). Naming the playback
-    means a stop can never silence a newer one; a cancelled playback's later orders are dropped."""
+    """Silence the playback of turn `cancels`, now and for good: its later orders (still queued,
+    or overtaken by this HIGH-priority stop) are dropped too. Naming the playback means a stop can
+    never silence a newer one. Answered with Stopped, also when nothing of `cancels` was playing."""
 
-    cancels: str | None
+    cancels: str
     priority: int = field(default=Priority.HIGH, kw_only=True)
 
 
@@ -205,7 +206,16 @@ class Stopped(TurnEvent):
 
 @dataclass(frozen=True, slots=True)
 class CaptureUtteranceCmd(TurnCommand):
-    pass
+    """Record one utterance from the microphone. A new capture replaces one still running."""
+
+
+@dataclass(frozen=True, slots=True)
+class StopCaptureCmd(TurnCommand):
+    """End the capture ordered by this turn, if it is still recording: the state that ordered it
+    is leaving, or the capture is stuck. It frees the microphone at once (and barge-in, which is
+    off while capturing). Nothing is published in reply."""
+
+    priority: int = field(default=Priority.HIGH, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

@@ -18,7 +18,7 @@ from base_agent.bus import (
 )
 from base_agent.runtime import EXIT_FAILED, EXIT_OK, AgentRuntime, attach
 from base_agent.workers import ActiveWorker, ReactiveWorker
-from tests.support import TIMEOUT, Ask, BusTestCase, Done, EchoWorker, Journal, RestState, Work
+from tests.support import TIMEOUT, Ask, BusTestCase, BusyState, Done, EchoWorker, Journal, RestState, Work
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +322,7 @@ class LifecycleHookTests(BusTestCase):
         (error,) = self.of(ErrorMessage)
         self.assertEqual(error.source, "HookedReactive.start")
         self.assertEqual(str(error.error), "broken cannot start")
+        self.assertEqual(self.transitions(), [])  # the agent never started
 
     async def test_a_failing_stop_is_logged_and_the_other_workers_still_stop(self) -> None:
         log = Lifecycle()
@@ -337,6 +338,103 @@ class LifecycleHookTests(BusTestCase):
         runtime = AgentRuntime(self.bus, self.machine(), reactive=[HookedReactive("model", log)], active=[Crashing()])
         self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_FAILED)
         self.assertEqual(log.calls, ["start model", "stop model"])
+
+
+class Hanging(ReactiveWorker):
+    """A reaction that never ends on its own; it records its cancellation and its stop()."""
+
+    def __init__(self, log: Lifecycle) -> None:
+        self.log = log
+
+    @on(Ping)
+    async def _hang(self, msg: Ping, out: Outbox) -> None:
+        try:
+            await asyncio.sleep(TIMEOUT * 10)
+        finally:
+            self.log.calls.append("reaction cancelled")
+
+    async def stop(self) -> None:
+        self.log.calls.append("stop")
+
+
+class Listening(ActiveWorker):
+    """An active worker that runs until cancelled, like a microphone loop."""
+
+    def __init__(self, log: Lifecycle) -> None:
+        self.log = log
+        self.running = asyncio.Event()
+
+    async def run(self, out: Outbox) -> None:
+        self.running.set()
+        try:
+            await asyncio.sleep(TIMEOUT * 10)
+        finally:
+            self.log.calls.append("run cancelled")
+
+    async def stop(self) -> None:
+        self.log.calls.append("stop")
+
+
+class SlowStop(HookedReactive):
+    """stop() waits until released, so the test can cancel the run in the middle of it."""
+
+    def __init__(self, name: str, log: Lifecycle) -> None:
+        super().__init__(name, log)
+        self.stopping = asyncio.Event()
+
+    async def stop(self) -> None:
+        self.log.calls.append(f"stopping {self.name}")
+        self.stopping.set()
+        await asyncio.sleep(TIMEOUT * 10)
+
+
+class ShutdownTests(BusTestCase):
+    async def test_the_work_abandoned_by_the_drain_is_cancelled_before_stop(self) -> None:
+        log = Lifecycle()
+        runtime = AgentRuntime(
+            self.bus, self.machine(), reactive=[Hanging(log)], active=[Producer(Ping())], shutdown_timeout=0.05
+        )
+        with self.assertLogs("base_agent.runtime", "WARNING"):
+            self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), EXIT_OK)
+        self.assertEqual(log.calls, ["reaction cancelled", "stop"])
+
+    async def test_cancelling_the_run_stops_the_active_workers_before_their_stop(self) -> None:
+        log = Lifecycle()
+        listening = Listening(log)
+        task = asyncio.create_task(AgentRuntime(self.bus, self.machine(), active=[listening]).run())
+        await asyncio.wait_for(listening.running.wait(), TIMEOUT)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, TIMEOUT)
+        self.assertEqual(log.calls, ["run cancelled", "stop"])
+        leftovers = {t.get_name() for t in asyncio.all_tasks()} & {"event-bus", "machine-finished", "active-workers"}
+        self.assertEqual(leftovers, set())
+
+    async def test_a_cancellation_during_stop_still_stops_the_other_workers(self) -> None:
+        log = Lifecycle()
+        slow = SlowStop("slow", log)
+        task = asyncio.create_task(
+            AgentRuntime(self.bus, self.machine(), reactive=[HookedReactive("other", log), slow]).run()
+        )
+        await asyncio.wait_for(slow.stopping.wait(), TIMEOUT)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, TIMEOUT)
+        self.assertEqual(log.calls[-2:], ["stopping slow", "stop other"])
+
+
+class FinishingBusy(BusyState):
+    """A turn whose end also ends the run, with code 42."""
+
+    @on(Done)
+    async def _done(self, msg: Done) -> MachineState[Journal]:
+        return FinalState(self.machine)
+
+
+class FinishingRest(RestState):
+    @on(Ask)
+    async def _ask(self, msg: Ask) -> MachineState[Journal]:
+        return FinishingBusy(self.machine, query=msg.query)
 
 
 class FinishTests(BusTestCase):
@@ -358,6 +456,15 @@ class FinishTests(BusTestCase):
         await self.bus.publish(Ask(query="quit"))
         self.assertEqual(await asyncio.wait_for(task, TIMEOUT), 42)
         self.assertEqual([d.answer for d in self.of(Done)], ["Echo: a"])
+
+    async def test_a_finish_reached_while_the_work_in_flight_drains_sets_the_exit_code(self) -> None:
+        worker = EchoWorker()
+        worker.gate.clear()  # the turn is still running when the only active worker returns
+        machine = StateMachine(self.bus, Journal(), initial=FinishingRest)
+        runtime = AgentRuntime(self.bus, machine, reactive=[worker], active=[Producer(Ask(query="a"))])
+        asyncio.get_running_loop().call_later(0.05, worker.gate.set)
+        self.assertEqual(await asyncio.wait_for(runtime.run(), TIMEOUT), 42)
+        self.assertEqual(self.transitions()[-1], ("BUSY", "FINAL"))
 
 
 if __name__ == "__main__":

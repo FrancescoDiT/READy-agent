@@ -2,7 +2,7 @@
 
 import unittest
 
-from ready_agent.fsm.replies import normalize, understand_question, understand_reply
+from ready_agent.fsm.replies import has_words, normalize, understand_question, understand_reply
 from ready_agent.messages import Understood
 
 
@@ -12,6 +12,18 @@ class NormalizeTests(unittest.TestCase):
 
     def test_apostrophes_are_kept_and_unified(self) -> None:
         self.assertEqual(normalize("That\N{RIGHT SINGLE QUOTATION MARK}s all."), "that's all")
+
+
+class HasWordsTests(unittest.TestCase):
+    def test_silence_and_noise_have_no_words(self) -> None:
+        for text in ("", "   ", "...", "?!", "\N{EIGHTH NOTE}", "- -", "'", "_"):
+            with self.subTest(text=text):
+                self.assertFalse(has_words(text))
+
+    def test_any_letter_or_digit_is_a_word(self) -> None:
+        for text in ("a", "42", "Why?", "caf\N{LATIN SMALL LETTER E WITH ACUTE}"):
+            with self.subTest(text=text):
+                self.assertTrue(has_words(text))
 
 
 class ReplyTests(unittest.TestCase):

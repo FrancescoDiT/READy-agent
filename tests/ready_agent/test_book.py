@@ -2,7 +2,7 @@
 
 import unittest
 
-from ready_agent.text.book import Book, Sentence, SentenceKind
+from ready_agent.text.book import Book, Document, Sentence, SentenceKind
 from tests.ready_agent.fakes import BOOK, make_book
 
 
@@ -16,16 +16,28 @@ class BookTests(unittest.TestCase):
             with self.subTest(index=index), self.assertRaises(IndexError):
                 BOOK[index]
 
-    def test_indexes_out_of_order_are_rejected(self) -> None:
-        sentence = Sentence(
-            index=1, text="A.", display="A.", doc_id="d", heading_path=(), kind=SentenceKind.PROSE, block=0
-        )
-        with self.assertRaises(ValueError):
-            Book(documents=(), sentences=(sentence,))
+    def test_broken_invariants_are_rejected(self) -> None:
+        doc_a, doc_b = Document("a", "A", ""), Document("b", "B", "")
+
+        def sentence(index: int, doc_id: str, block: int) -> Sentence:
+            return Sentence(index, "S.", "S.", doc_id, (), SentenceKind.PROSE, block)
+
+        cases = {
+            "index out of order": ((doc_a,), (sentence(1, "a", 0),)),
+            "unknown document": ((doc_a,), (sentence(0, "c", 0),)),
+            "duplicate doc_id": ((doc_a, doc_a), (sentence(0, "a", 0),)),
+            "block going back": ((doc_a,), (sentence(0, "a", 1), sentence(1, "a", 0))),
+            "block across documents": ((doc_a, doc_b), (sentence(0, "a", 0), sentence(1, "b", 0))),
+        }
+        for case, (documents, sentences) in cases.items():
+            with self.subTest(case), self.assertRaises(ValueError):
+                Book(documents=documents, sentences=sentences)
 
     def test_next_text_is_for_synthesis_ahead(self) -> None:
         self.assertEqual(BOOK.next_text(0), "Two.")
         self.assertIsNone(BOOK.next_text(3))
+        with self.assertRaises(IndexError):
+            BOOK.next_text(-1)
 
     def test_a_paragraph_is_the_block_of_the_sentence(self) -> None:
         self.assertEqual([s.text for s in BOOK.paragraph(0)], ["One.", "Two."])
@@ -37,6 +49,10 @@ class BookTests(unittest.TestCase):
         self.assertEqual(BOOK.passage(0, before=3, after=1), "One. Two.")
         self.assertEqual(BOOK.passage(3, before=1, after=5), "Three. Four.")
         self.assertEqual(BOOK.passage(2, before=0, after=0), "Three.")
+        self.assertEqual(BOOK.passage(4, before=2, after=1), "Three. Four.")  # the cursor after the last word
+        for index in (-1, 5):
+            with self.subTest(index=index), self.assertRaises(IndexError):
+                BOOK.passage(index, before=1, after=1)
 
     def test_the_book_is_immutable(self) -> None:
         with self.assertRaises(AttributeError):
