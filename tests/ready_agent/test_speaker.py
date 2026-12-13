@@ -274,6 +274,32 @@ class PauseTests(SpeakerTestCase):
         self.assertEqual(self.speaker.cancel(TURN), 4)
         self.assertFalse(await playback.finished())
 
+    async def test_a_sentence_ordered_during_the_suspicion_waits_for_it(self) -> None:
+        first = self.speaker.narrate(TURN, 0, "one")
+        await self.play(first)  # the user starts talking between two sentences
+        self.speaker.pause()
+        second = self.speaker.narrate(TURN, 1, "two three")
+        heard = len(self.device.heard)
+        self.device.pump(20)
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.device.heard), heard)
+        self.assertFalse(done(second))
+        self.speaker.resume()
+        await self.play(second)
+        self.assertTrue(await second.finished())
+
+    async def test_a_confirmed_barge_in_holds_nothing_new(self) -> None:
+        held = self.speaker.narrate(TURN, 0, "one two")
+        await pump_until(self.device, lambda: len(self.device.heard) > 0)
+        self.speaker.pause()
+        self.speaker.release()
+        self.device.pump(5)
+        self.assertFalse(done(held))  # held until its turn is stopped
+        self.assertEqual(self.speaker.cancel(TURN), 0)
+        later = self.speaker.narrate("next turn", 1, "three")
+        await self.play(later)
+        self.assertTrue(await later.finished())
+
     async def test_a_prompt_is_not_paused(self) -> None:
         playback = self.speaker.prompt(TURN, "Shall I continue?")
         await pump_until(self.device, lambda: len(self.device.heard) > 0)
@@ -345,6 +371,24 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         device.open_error = SpeakerError("Cannot open the speaker")
         with self.assertRaises(SpeakerError):
             await Speaker(device, EchoReference(RATE), FakeSynthesizer).start()
+
+    async def test_a_start_cancelled_while_the_device_opens_closes_it(self) -> None:
+        device, opening, release = FakeOutputDevice(), threading.Event(), threading.Event()
+        plain_open = device.open
+
+        def slow_open(render: Callable[[Samples], None], on_failure: Callable[[str], None]) -> None:
+            opening.set()
+            release.wait(TIMEOUT)
+            plain_open(render, on_failure)
+
+        device.open = slow_open
+        start = asyncio.create_task(Speaker(device, EchoReference(RATE), FakeSynthesizer).start())
+        await asyncio.to_thread(opening.wait, TIMEOUT)
+        start.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await start
+        release.set()
+        await until(lambda: device.closed)
 
     async def test_start_fails_when_the_model_cannot_load(self) -> None:
         def broken() -> FakeSynthesizer:

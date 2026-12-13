@@ -275,6 +275,7 @@ class Speaker:
         # shared with the device's thread
         self._lock = threading.Lock()
         self._track: _Track | None = None
+        self._suspended = False  # a barge-in is being verified: narration and answers wait
         self._cursors: OrderedDict[str, int] = OrderedDict()
         self._blocks = 0  # blocks rendered: the device is alive while it grows
 
@@ -290,13 +291,28 @@ class Speaker:
             if len(set(rates)) != 1:
                 raise ValueError("the synthesizer, the output device and the echo reference use different sample rates")
             self._failure = None
-            await asyncio.to_thread(self._device.open, partial(self._render, loop), partial(self._on_failure, loop))
+            await self._open_device(loop)
         except BaseException:
             executor.shutdown(wait=False, cancel_futures=True)
             raise
         player = asyncio.create_task(self._play_queue(), name="speaker")
         player.add_done_callback(self._player_ended)
         self._running = _Running(loop, executor, synthesizer, player)
+
+    async def _open_device(self, loop: asyncio.AbstractEventLoop) -> None:
+        opening = asyncio.ensure_future(
+            asyncio.to_thread(self._device.open, partial(self._render, loop), partial(self._on_failure, loop))
+        )
+        try:
+            await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            # the open goes on in its thread, and stop() will not know of the stream it opens
+            opening.add_done_callback(self._close_if_opened)
+            raise
+
+    def _close_if_opened(self, opening: asyncio.Future[None]) -> None:
+        if not opening.cancelled() and opening.exception() is None:
+            threading.Thread(target=self._device.close, name="speaker-close", daemon=True).start()
 
     async def stop(self) -> None:
         """End what is playing or queued (as stopped), close the stream and the synthesis thread."""
@@ -345,18 +361,27 @@ class Speaker:
         return cursor
 
     def pause(self) -> None:
-        """Hold the narration or answer in progress where it is; a prompt goes on."""
+        """A barge-in is suspected: hold the narration or answer in progress where it is, and any
+        that would start before resume() or release(); a prompt goes on."""
         playback = self._current
-        if playback is not None and playback.pausable:
-            with self._lock:
+        with self._lock:
+            self._suspended = True
+            if playback is not None and playback.pausable:
                 playback.paused = True
 
     def resume(self) -> None:
-        """Go on from where pause() held the playback in progress."""
+        """The suspicion is cleared: go on from where pause() held the playback."""
         playback = self._current
-        if playback is not None:
-            with self._lock:
+        with self._lock:
+            self._suspended = False
+            if playback is not None:
                 playback.paused = False
+
+    def release(self) -> None:
+        """The barge-in is confirmed: what pause() held stays held until its turn is cancelled,
+        but nothing that starts from now on waits (the state that hears the user may say nothing)."""
+        with self._lock:
+            self._suspended = False
 
     # --- the event loop's side ------------------------------------------------------------------
 
@@ -470,6 +495,8 @@ class Speaker:
         with self._lock:
             self._blocks += 1
             track = self._track
+            if track is not None and not track.started and self._suspended and track.playback.pausable:
+                track.playback.paused = True  # it would start while a barge-in is being verified
             if track is not None and not track.playback.paused:
                 playback = track.playback
                 if not track.started:

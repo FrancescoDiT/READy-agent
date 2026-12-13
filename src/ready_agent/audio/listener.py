@@ -26,6 +26,7 @@ from ready_agent.audio.echo import EchoReference
 from ready_agent.audio.vad import SAMPLE_RATE, WINDOW
 
 FRAME: Final = SAMPLE_RATE // 100  # 10 ms: the unit of the echo canceller
+MAX_FAR_BACKLOG_S: Final = 0.04  # two of the speaker's 20 ms blocks: its normal lead over the microphone
 MIC_UNAVAILABLE: Final = (
     "Microphone not available: allow your terminal in System Settings > Privacy & Security > Microphone"
 )
@@ -358,9 +359,13 @@ class ListenerEngine:
         return True
 
     def _far(self) -> tuple[Pcm, int]:
-        """The 10 ms the speaker played while this microphone frame was recorded."""
+        """The 10 ms the speaker played while this microphone frame was recorded. The speaker
+        writes ahead in blocks of its own; a backlog beyond MAX_FAR_BACKLOG_S (what it wrote before
+        the listener started, or clock drift) is dropped, or the reference would reach the echo
+        canceller after its echo, where it cannot cancel anything."""
         if self._echo is None:
             return _NO_ECHO, SAMPLE_RATE
+        self._echo.trim(round(self._echo.sample_rate * MAX_FAR_BACKLOG_S))
         played = self._echo.read(self._echo.sample_rate // 100)
         return (np.clip(played, -1.0, 1.0) * 32767).astype(np.int16), self._echo.sample_rate
 
@@ -592,7 +597,13 @@ class Listener:
             raise
         thread = threading.Thread(target=self._run, args=(engine,), name="ready-listener", daemon=True)
         with self._lock:
-            self._thread = thread
+            closed = self._closed
+            if not closed:
+                self._thread = thread
+        if closed:  # close() ran while the device was opening, and found nothing to close
+            self._accepting = False
+            self._device.close()
+            raise MicrophoneError(MIC_OFF)
         thread.start()
 
     async def capture(self) -> bytes | None:

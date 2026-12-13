@@ -5,7 +5,9 @@ import asyncio
 import concurrent.futures
 import contextlib
 import dataclasses
+import threading
 import unittest
+from collections.abc import Callable
 from unittest.mock import patch
 
 import numpy as np
@@ -24,6 +26,7 @@ from ready_agent.audio.listener import (
     ListenerTiming,
     LiveKitEchoCanceller,
     MicrophoneError,
+    Pcm,
     SoundDeviceInput,
 )
 from ready_agent.audio.vad import SAMPLE_RATE, WINDOW
@@ -269,7 +272,7 @@ class CaptureTests(EngineTestCase):
 class EchoAndDeviceTests(EngineTestCase):
     def test_the_speaker_reference_is_read_10_ms_per_frame_at_its_own_rate(self) -> None:
         echo = EchoReference(24_000)
-        echo.write(np.full(2400, 0.5, dtype=np.float32))
+        echo.write(np.full(960, 0.5, dtype=np.float32))  # MAX_FAR_BACKLOG_S
         f = self.play(self.make(echo=echo), ("quiet", 2))
         f.to(1)
         frames = fed(1) // FRAME
@@ -277,7 +280,15 @@ class EchoAndDeviceTests(EngineTestCase):
         far, rate = self.canceller.far[0]
         self.assertEqual((len(far), rate), (240, 24_000))
         self.assertTrue(np.all(far == 16383))
-        self.assertEqual(len(echo), 2400 - frames * 240)
+        self.assertEqual(len(echo), 960 - frames * 240)
+
+    def test_what_the_speaker_played_before_the_listener_started_is_skipped(self) -> None:
+        echo = EchoReference(24_000)
+        echo.write(np.zeros(24_000 - 960, dtype=np.float32))  # a second of silence nobody read
+        echo.write(np.full(960, 0.5, dtype=np.float32))  # what is playing now
+        self.play(self.make(echo=echo), ("quiet", 2)).to(1)
+        far, _ = self.canceller.far[0]
+        self.assertTrue(np.all(far == 16383), "the reference lags behind the echo")
 
     def test_without_a_reference_the_far_end_is_silence(self) -> None:
         self.play(self.make(), ("quiet", 2)).to(1)
@@ -377,6 +388,27 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(listener.available)
         with self.assertRaisesRegex(MicrophoneError, "System Settings > Privacy & Security > Microphone"):
             await listener.capture()
+
+    async def test_a_close_while_the_device_opens_leaves_nothing_running(self) -> None:
+        mic, opening, closed = FakeMicrophone(), threading.Event(), threading.Event()
+        plain_open = mic.open
+
+        def slow_open(on_block: Callable[[Pcm], None], on_stopped: Callable[[], None]) -> None:
+            opening.set()
+            closed.wait(TIMEOUT)
+            plain_open(on_block, on_stopped)
+
+        mic.open = slow_open
+        listener = self.make(mic)
+        opened = asyncio.create_task(asyncio.to_thread(listener.open))
+        await asyncio.to_thread(opening.wait, TIMEOUT)
+        listener.close()
+        closed.set()
+        with self.assertRaisesRegex(MicrophoneError, MIC_OFF):
+            await opened
+        self.assertEqual(mic.closed, 2)  # by close(), then by open() for the stream it opened late
+        self.assertFalse(listener.available)
+        self.assertFalse(any(t.name == "ready-listener" for t in threading.enumerate()))
 
     async def test_a_capture_before_open_fails(self) -> None:
         with self.assertRaisesRegex(MicrophoneError, MIC_OFF):

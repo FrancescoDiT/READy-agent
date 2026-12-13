@@ -13,6 +13,7 @@ from ready_agent.audio.speaker import Speaker
 from ready_agent.messages import (
     AnswerFinished,
     BargeInCleared,
+    BargeInDetected,
     BargeInSuspected,
     PlaybackResumed,
     PromptSpoken,
@@ -126,6 +127,14 @@ class SpeakerWorkerTests(BusTestCase):
         await self.bus.publish(BargeInCleared())
         await pump_until(self.device, lambda: self.of(SentencePlayed))
         np.testing.assert_array_equal(self.device.heard, tone(20))  # nothing lost, nothing repeated
+
+    async def test_after_a_confirmed_barge_in_the_next_turn_plays(self) -> None:
+        self.run_bus()
+        await self.bus.publish(BargeInSuspected())  # between sentences: nothing is playing
+        await self.bus.publish(BargeInDetected())  # the state that hears it may say nothing
+        await self.bus.publish(SpeakSentenceCmd(index=0, text="one two", request_id="resumed"))
+        await pump_until(self.device, lambda: self.of(SentencePlayed))
+        self.assertEqual(self.results(SentencePlayed), [("SentencePlayed", "resumed", 0)])
 
     async def test_a_failed_synthesis_ends_the_turn_of_its_order(self) -> None:
         self.run_bus()

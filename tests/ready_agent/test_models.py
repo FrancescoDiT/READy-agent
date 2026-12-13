@@ -1,4 +1,4 @@
-"""The Kokoro model files: pinned, verified before every use, downloaded atomically."""
+"""The model files: pinned, verified before every use, downloaded atomically."""
 
 import hashlib
 import io
@@ -11,14 +11,20 @@ from contextlib import AbstractContextManager
 from http.client import HTTPMessage
 from pathlib import Path
 
-from ready_agent.audio import models
-from ready_agent.audio.models import (
+from ready_agent import models
+from ready_agent.models import (
+    EMBEDDING_MODELS,
     KOKORO_RELEASE_URL,
+    WHISPER_MODELS,
     ModelFile,
     ModelFileError,
+    Snapshot,
     Stream,
+    ensure_embedding_model,
     ensure_file,
     ensure_kokoro,
+    ensure_snapshot,
+    ensure_whisper,
     fetch_https,
 )
 from ready_agent.settings import default_cache_dir
@@ -108,6 +114,64 @@ class EnsureKokoroTests(unittest.TestCase):
         for variant in models.KOKORO_MODELS:
             model, voices = ensure_kokoro(default_cache_dir(), variant, fetch=refuse)
             self.assertTrue(model.is_file() and voices.is_file())
+
+
+class EnsureSnapshotTests(unittest.TestCase):
+    def test_every_file_comes_from_the_pinned_commit_and_is_verified(self) -> None:
+        other = b"tokenizer"
+        snapshot = Snapshot(
+            "org/model", "0123abcd", (FILE, ModelFile("tok.json", len(other), hashlib.sha256(other).hexdigest()))
+        )
+        served = {"model.onnx": CONTENT, "tok.json": other}
+        urls: list[str] = []
+
+        def server(url: str) -> AbstractContextManager[Stream]:
+            urls.append(url)
+            return io.BytesIO(served[url.rsplit("/", 1)[1]])
+
+        with tempfile.TemporaryDirectory() as cache:
+            directory = ensure_snapshot(Path(cache) / "m", snapshot, fetch=server)
+            self.assertEqual(sorted(os.listdir(directory)), ["model.onnx", "tok.json"])
+            ensure_snapshot(directory, snapshot, fetch=refuse)  # present and verified: nothing downloaded
+        self.assertEqual(
+            urls,
+            [
+                "https://huggingface.co/org/model/resolve/0123abcd/model.onnx",
+                "https://huggingface.co/org/model/resolve/0123abcd/tok.json",
+            ],
+        )
+
+    def test_whisper_and_the_embedding_model_have_their_own_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as cache:
+            with self.assertRaises(ModelFileError):
+                ensure_whisper(Path(cache), "small.en", fetch=Server(b"not the model"))
+            with self.assertRaises(ModelFileError):
+                ensure_embedding_model(Path(cache), "BAAI/bge-small-en-v1.5", fetch=Server(b"not the model"))
+            self.assertEqual(sorted(os.listdir(cache)), ["embeddings", "whisper"])
+            self.assertTrue((Path(cache) / "embeddings" / "BAAI--bge-small-en-v1.5").is_dir())
+
+    def test_unknown_models_are_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "small.en"):
+            ensure_whisper(Path("/nonexistent"), "../../etc", fetch=refuse)
+        with self.assertRaisesRegex(ValueError, "bge-small"):
+            ensure_embedding_model(Path("/nonexistent"), "any/model", fetch=refuse)
+
+    def test_pins_name_a_commit_and_full_hashes(self) -> None:
+        for snapshot in (*WHISPER_MODELS.values(), *EMBEDDING_MODELS.values()):
+            with self.subTest(snapshot.repo):
+                self.assertRegex(snapshot.revision, r"^[0-9a-f]{40}$")
+                for file in snapshot.files:
+                    self.assertRegex(file.sha256, r"^[0-9a-f]{64}$")
+                    self.assertNotIn("/", file.name)
+
+    @unittest.skipUnless(
+        os.environ.get("READY_AUDIO_TESTS") == "1", "set READY_AUDIO_TESTS=1 to verify the cached models"
+    )
+    def test_the_cached_files_match_their_pins(self) -> None:
+        for name in WHISPER_MODELS:
+            ensure_whisper(default_cache_dir(), name, fetch=refuse)
+        for name in EMBEDDING_MODELS:
+            ensure_embedding_model(default_cache_dir(), name, fetch=refuse)
 
 
 class HttpsOnlyTests(unittest.TestCase):

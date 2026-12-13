@@ -9,6 +9,7 @@ import re
 import threading
 import unittest
 import wave
+from functools import partial
 from pathlib import Path
 from typing import Final
 
@@ -26,6 +27,9 @@ from ready_agent.audio.listener import (
 )
 from ready_agent.audio.transcriber import WhisperTranscriber
 from ready_agent.audio.vad import SAMPLE_RATE, WINDOW, SileroVad
+from ready_agent.models import ensure_whisper
+from ready_agent.settings import default_cache_dir
+from tests.ready_agent.test_models import refuse
 
 ENABLED: Final = os.environ.get("READY_AUDIO_TESTS") == "1"
 KOKORO: Final = Path.home() / ".cache" / "ready-agent" / "kokoro"
@@ -101,7 +105,7 @@ class RealSpeechTests(unittest.TestCase):
         seconds = len(utterance) / 2 / SAMPLE_RATE
         self.assertGreater(seconds, len(self.speech) / SAMPLE_RATE)
         self.assertLess(seconds, len(self.speech) / SAMPLE_RATE + 1.5)  # pre-roll and end silence
-        transcriber = WhisperTranscriber("small.en", local_files_only=True)
+        transcriber = WhisperTranscriber(partial(ensure_whisper, default_cache_dir(), "small.en", fetch=refuse))
         transcriber.load()
         self.assertEqual(words(transcriber.transcribe(utterance, SAMPLE_RATE)), words(SENTENCE))
 

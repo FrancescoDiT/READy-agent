@@ -4,11 +4,13 @@ import os
 import re
 import unittest
 import zlib
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
 
+from ready_agent.models import ensure_embedding_model
 from ready_agent.rag.contracts import Chunk
 from ready_agent.rag.retrieval import (
     BM25Retriever,
@@ -18,6 +20,7 @@ from ready_agent.rag.retrieval import (
     Vectors,
 )
 from ready_agent.settings import Settings
+from tests.ready_agent.test_models import refuse
 
 
 class HashingEmbedder:
@@ -143,16 +146,22 @@ class FastEmbedEmbedderTests(unittest.TestCase):
     def test_the_model_is_created_on_first_use_only_once_in_the_cache_folder(self) -> None:
         with mock.patch("ready_agent.rag.retrieval.TextEmbedding") as model_class:
             model_class.return_value.embed.side_effect = lambda texts: iter([np.ones(3)] * len(texts))
-            embedder = FastEmbedEmbedder("some/model", Path("/cache"))
+            locate = mock.Mock(return_value=Path("/cache/embeddings/some--model"))
+            embedder = FastEmbedEmbedder("some/model", locate)
             model_class.assert_not_called()
             vectors = embedder.embed(["a", "b"])
             embedder.embed(["c"])
-        model_class.assert_called_once_with(model_name="some/model", cache_dir=str(Path("/cache/fastembed")))
+        model_class.assert_called_once_with(
+            model_name="some/model",
+            specific_model_path=str(Path("/cache/embeddings/some--model")),
+            local_files_only=True,
+        )
+        locate.assert_called_once_with()
         self.assertEqual((vectors.dtype, vectors.shape), (np.float32, (2, 3)))
 
     def test_a_model_that_cannot_load_says_what_to_do_and_is_retried(self) -> None:
         with mock.patch("ready_agent.rag.retrieval.TextEmbedding", side_effect=[OSError("offline"), mock.DEFAULT]):
-            embedder = FastEmbedEmbedder("some/model", Path("/cache"))
+            embedder = FastEmbedEmbedder("some/model", lambda: Path("/cache"))
             with self.assertRaises(EmbeddingModelError) as caught:
                 embedder.embed(["a"])
             self.assertIn("could not be loaded: connect to the internet once", str(caught.exception))
@@ -162,10 +171,10 @@ class FastEmbedEmbedderTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("READY_AUDIO_TESTS") == "1", "set READY_AUDIO_TESTS=1 to use the real model")
     def test_the_real_model_ranks_by_meaning(self) -> None:
         settings = Settings()
-        cached = settings.cache_dir / "fastembed"
-        if not any(cached.glob(f"*{settings.embedding_model.split('/')[-1]}*")):
-            self.skipTest(f"{settings.embedding_model} is not in {cached}: the tests never download it")
-        embedder = FastEmbedEmbedder(settings.embedding_model, settings.cache_dir)
+        embedder = FastEmbedEmbedder(
+            settings.embedding_model,
+            partial(ensure_embedding_model, settings.cache_dir, settings.embedding_model, fetch=refuse),
+        )
         texts = ("The invoice is due at the end of the month.", "Penguins live in the southern hemisphere.")
         retriever = HybridRRFRetriever(chunks_of(*texts), embedder)
         self.assertEqual(ids(retriever.retrieve("When must the bill be paid?", top_k=1)), ["c0"])

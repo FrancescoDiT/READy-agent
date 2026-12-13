@@ -69,6 +69,17 @@ class EchoReference:
             self._size -= taken
         return out
 
+    def trim(self, keep: int) -> None:
+        """Drop the oldest samples so that at most `keep` remain: a backlog older than the reader
+        needs (audio played before it started, or clock drift) only delays the reference."""
+        if keep < 0:
+            raise ValueError("keep must not be negative")
+        with self._lock:
+            excess = self._size - keep
+            if excess > 0:
+                self._start = (self._start + excess) % len(self._buffer)
+                self._size = keep
+
     def clear(self) -> None:
         with self._lock:
             self._start = 0

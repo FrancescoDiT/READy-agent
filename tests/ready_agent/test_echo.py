@@ -50,6 +50,16 @@ class EchoReferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             EchoReference(10).read(-1)
 
+    def test_trim_keeps_the_newest_samples(self) -> None:
+        echo = EchoReference(10, capacity_s=1.0)
+        echo.write(np.arange(8, dtype=np.float32))
+        echo.trim(3)
+        np.testing.assert_array_equal(echo.read(3), [5, 6, 7])
+        echo.trim(5)  # less than kept: nothing to drop
+        self.assertEqual(len(echo), 0)
+        with self.assertRaises(ValueError):
+            echo.trim(-1)
+
     def test_a_writer_and_a_reader_in_two_threads_keep_the_order(self) -> None:
         """A smoke test of the two audio threads (under the GIL it cannot prove the lock): a small
         buffer wraps and overflows many times, and what the reader gets must still be the written

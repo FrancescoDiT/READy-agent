@@ -7,6 +7,7 @@ compare their scores, which live on different scales."""
 import logging
 import re
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final, Protocol
 
@@ -39,13 +40,14 @@ class EmbeddingModelError(RuntimeError):
 
 
 class FastEmbedEmbedder:
-    """A fastembed model, created on first use: the first use of a model name downloads it into
-    `cache_dir`/fastembed, so READy starts without waiting and works offline once it is there.
-    Safe to share between threads."""
+    """A fastembed model, created on first use, so READy starts without waiting for it.
+    `locate_model` returns the model's directory with every file verified
+    (models.ensure_embedding_model, which downloads what is missing): fastembed itself never
+    downloads anything. Safe to share between threads."""
 
-    def __init__(self, model_name: str, cache_dir: Path) -> None:
+    def __init__(self, model_name: str, locate_model: Callable[[], Path]) -> None:
         self._model_name = model_name
-        self._cache_dir = cache_dir / "fastembed"
+        self._locate_model = locate_model
         self._model: TextEmbedding | None = None
         self._lock = threading.Lock()
 
@@ -57,8 +59,12 @@ class FastEmbedEmbedder:
             if self._model is None:
                 _log.info("loading the embedding model %s", self._model_name)
                 try:
-                    self._model = TextEmbedding(model_name=self._model_name, cache_dir=str(self._cache_dir))
-                except Exception as exc:  # fastembed fails in many ways: download, files, ONNX runtime
+                    self._model = TextEmbedding(
+                        model_name=self._model_name,
+                        specific_model_path=str(self._locate_model()),
+                        local_files_only=True,
+                    )
+                except Exception as exc:  # the download, the files, ONNX Runtime: each fails its own way
                     raise EmbeddingModelError(
                         f"the embedding model {self._model_name} could not be loaded: connect to the internet "
                         "once to download it, or set READY_RETRIEVER=bm25."

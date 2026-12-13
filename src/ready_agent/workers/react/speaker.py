@@ -7,6 +7,7 @@ from ready_agent.audio.speaker import Speaker
 from ready_agent.messages import (
     AnswerFinished,
     BargeInCleared,
+    BargeInDetected,
     BargeInSuspected,
     PlaybackResumed,
     PromptSpoken,
@@ -72,3 +73,7 @@ class SpeakerWorker(ReactiveWorker):
     @on(BargeInCleared)
     async def _cleared(self, msg: BargeInCleared, out: Outbox) -> None:
         self._speaker.resume()
+
+    @on(BargeInDetected)
+    async def _detected(self, msg: BargeInDetected, out: Outbox) -> None:
+        self._speaker.release()  # the state that hears it stops what is held

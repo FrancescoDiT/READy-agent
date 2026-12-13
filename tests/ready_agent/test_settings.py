@@ -91,6 +91,8 @@ class ParsingTests(unittest.TestCase):
             "READY_CALL_TIMEOUT_S": "inf",
             "READY_MODEL": " ",
             "READY_TTS_MODEL": "fp8",
+            "READY_WHISPER_MODEL": "large-v3",  # not pinned
+            "READY_EMBEDDING_MODEL": "BAAI/bge-large-en-v1.5",  # not pinned
             "READY_CHUNKER": "fixed",
             "READY_RETRIEVER": "dense",
             "READY_END_SILENCE_S": "20",

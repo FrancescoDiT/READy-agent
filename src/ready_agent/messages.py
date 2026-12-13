@@ -82,7 +82,7 @@ class AudioUnavailable(Event):
     """A sound device cannot be used, e.g. the terminal has no microphone permission. READy goes
     on without it where it can (the keys still work); the status line says why."""
 
-    device: str  # "microphone" or "speaker"
+    device: str  # "microphone": the speaker's failures end the turns that need it instead
     reason: str
 
 

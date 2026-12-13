@@ -1,8 +1,9 @@
-"""The Kokoro model files: found in the cache, or downloaded once, and verified before every use.
+"""The model files READy runs (Kokoro, Whisper, the embedding model): found in READy's cache, or
+downloaded once, and verified before every use.
 
-Every file is pinned by size and SHA-256, so a damaged, truncated or tampered file is refused
-instead of being loaded into ONNX Runtime. Everything here blocks (disk, network, hashing): call
-it in a thread."""
+Every file is pinned by size and SHA-256 (Hugging Face files also by repository commit), so a
+damaged, truncated or tampered file is refused instead of being loaded into ONNX Runtime or
+CTranslate2. Everything here blocks (disk, network, hashing): call it in a thread."""
 
 import hashlib
 import http.client
@@ -21,6 +22,7 @@ from urllib.parse import urlsplit
 logger = logging.getLogger(__name__)
 
 KOKORO_RELEASE_URL: Final = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
+HUGGING_FACE_URL: Final = "https://huggingface.co/{repo}/resolve/{revision}/{name}"
 DOWNLOAD_TIMEOUT_S: Final = 30.0  # per network operation, not for the whole file
 _CHUNK: Final = 1 << 20
 
@@ -49,6 +51,49 @@ KOKORO_VOICES: Final = ModelFile(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    """The files a model needs from a Hugging Face repository, at one commit (a branch can move)."""
+
+    repo: str
+    revision: str
+    files: tuple[ModelFile, ...]
+
+
+# The hashes are checked against those Hugging Face publishes (LFS sha256, git blob ids).
+WHISPER_MODELS: Final[Mapping[str, Snapshot]] = {
+    "small.en": Snapshot(
+        "Systran/faster-whisper-small.en",
+        "d1d751a5f8271d482d14ca55d9e2deeebbae577f",
+        (
+            ModelFile("config.json", 2_657, "666a9605530ac1f61fa8177f3702b4dacec9966749e42610839fcc32661d5fae"),
+            ModelFile("model.bin", 483_545_366, "62b2a45b05ee59acb4a5341b33ee35e041395d378d418a18acfe4c9e768ee37a"),
+            ModelFile("tokenizer.json", 2_128_466, "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df"),
+            ModelFile("vocabulary.txt", 422_309, "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf"),
+        ),
+    ),
+}
+EMBEDDING_MODELS: Final[Mapping[str, Snapshot]] = {  # by fastembed's name for the model
+    "BAAI/bge-small-en-v1.5": Snapshot(
+        "Qdrant/bge-small-en-v1.5-onnx-Q",
+        "aa8f8b060edb00e03bfdd08813a2949946c8ba55",
+        (
+            ModelFile("config.json", 706, "13582bcf2effc85b7bf3d3f5532e686bc1c9ce86bb009d10f0ec33cbe92299dd"),
+            ModelFile(
+                "model_optimized.onnx", 66_465_124, "51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431"
+            ),
+            ModelFile(
+                "special_tokens_map.json", 695, "5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a"
+            ),
+            ModelFile("tokenizer.json", 711_396, "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"),
+            ModelFile(
+                "tokenizer_config.json", 1_242, "0b29c7bfc889e53b36d9dd3e686dd4300f6525110eaa98c76a5dafceb2029f53"
+            ),
+        ),
+    ),
+}
+
+
 class Stream(Protocol):
     """A readable byte stream, such as an HTTP response."""
 
@@ -73,6 +118,39 @@ def ensure_kokoro(
         ensure_file(directory, model, KOKORO_RELEASE_URL + model.name, fetch=get, progress=progress),
         ensure_file(directory, KOKORO_VOICES, KOKORO_RELEASE_URL + KOKORO_VOICES.name, fetch=get, progress=progress),
     )
+
+
+def ensure_whisper(cache_dir: Path, name: str, *, fetch: Fetch | None = None, progress: Progress | None = None) -> Path:
+    """The directory of the Whisper model `name`, under cache_dir/whisper, every file verified."""
+    return ensure_snapshot(
+        cache_dir / "whisper" / name, _pinned("Whisper model", WHISPER_MODELS, name), fetch, progress
+    )
+
+
+def ensure_embedding_model(
+    cache_dir: Path, name: str, *, fetch: Fetch | None = None, progress: Progress | None = None
+) -> Path:
+    """The directory of the embedding model `name`, under cache_dir/embeddings, every file verified."""
+    directory = cache_dir / "embeddings" / name.replace("/", "--")
+    return ensure_snapshot(directory, _pinned("embedding model", EMBEDDING_MODELS, name), fetch, progress)
+
+
+def ensure_snapshot(
+    directory: Path, snapshot: Snapshot, fetch: Fetch | None = None, progress: Progress | None = None
+) -> Path:
+    """`directory`, holding every file of `snapshot`: the missing ones downloaded, all verified."""
+    get = fetch_https if fetch is None else fetch
+    for file in snapshot.files:
+        url = HUGGING_FACE_URL.format(repo=snapshot.repo, revision=snapshot.revision, name=file.name)
+        ensure_file(directory, file, url, fetch=get, progress=progress)
+    return directory
+
+
+def _pinned(kind: str, table: Mapping[str, Snapshot], name: str) -> Snapshot:
+    snapshot = table.get(name)
+    if snapshot is None:
+        raise ValueError(f"unknown {kind} {name!r}: choose one of {', '.join(table)}")
+    return snapshot
 
 
 def ensure_file(directory: Path, file: ModelFile, url: str, *, fetch: Fetch, progress: Progress | None = None) -> Path:
@@ -135,7 +213,7 @@ def _download(url: str, path: Path, file: ModelFile, fetch: Fetch, progress: Pro
 
 
 class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
-    """Follows redirects (GitHub sends release files from another host) but never to plain http."""
+    """Follows redirects (GitHub and Hugging Face send files from another host), never to plain http."""
 
     def redirect_request(
         self,

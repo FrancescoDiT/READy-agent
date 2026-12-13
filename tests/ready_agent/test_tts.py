@@ -7,8 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ready_agent.audio.models import Stream
 from ready_agent.audio.tts import KOKORO_SAMPLE_RATE, KokoroSynthesizer, load_kokoro
+from ready_agent.models import Stream
 from ready_agent.settings import default_cache_dir
 
 REAL = os.environ.get("READY_AUDIO_TESTS") == "1"

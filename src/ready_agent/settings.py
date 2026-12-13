@@ -16,10 +16,14 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
 
+from ready_agent.models import EMBEDDING_MODELS, KOKORO_MODELS, WHISPER_MODELS
 from ready_agent.session import CaptureMode
 
 ENV_PREFIX: Final = "READY_"
-KOKORO_VARIANTS: Final = ("fp16", "int8")  # the model files whose sha256 READy pins
+# only models whose files READy pins by sha256 can be chosen
+KOKORO_VARIANTS: Final = tuple(KOKORO_MODELS)
+WHISPER_MODEL_NAMES: Final = tuple(WHISPER_MODELS)
+EMBEDDING_MODEL_NAMES: Final = tuple(EMBEDDING_MODELS)
 CHUNKERS: Final = ("sentence_window",)
 RETRIEVERS: Final = ("hybrid_rrf", "bm25")  # bm25: the lexical half only, no embedding model
 
@@ -77,7 +81,7 @@ class Settings:
     cache_dir: Path = field(default_factory=default_cache_dir)
 
     def __post_init__(self) -> None:
-        for name in ("model", "voice", "whisper_model", "embedding_model"):
+        for name in ("model", "voice"):
             if not getattr(self, name).strip():
                 raise ConfigError(f"{name} must not be empty")
         for name in ("max_completion_tokens", "max_question_chars", "top_k"):
@@ -105,6 +109,8 @@ class Settings:
         if self.no_speech_timeout_s <= self.end_silence_s or self.max_utterance_s <= self.end_silence_s:
             raise ConfigError("no_speech_timeout_s and max_utterance_s must be longer than end_silence_s")
         _check_choice("tts_model", self.tts_model, KOKORO_VARIANTS)
+        _check_choice("whisper_model", self.whisper_model, WHISPER_MODEL_NAMES)
+        _check_choice("embedding_model", self.embedding_model, EMBEDDING_MODEL_NAMES)
         _check_choice("chunker", self.chunker, CHUNKERS)
         _check_choice("retriever", self.retriever, RETRIEVERS)
 

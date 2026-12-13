@@ -1,6 +1,8 @@
 """Speech to text: one finished utterance in, its words out."""
 
 import threading
+from collections.abc import Callable
+from pathlib import Path
 from typing import Final, Protocol
 
 import numpy as np
@@ -25,22 +27,21 @@ class WhisperTranscriber:
     """faster-whisper (CTranslate2) in English, greedy, one utterance at a time: a question of a
     few seconds takes about a second on a laptop CPU with small.en in int8.
 
-    The model comes from the Hugging Face cache, downloaded there the first time unless
-    `local_files_only`. The VAD filter is off (the listener already cut the utterance) and so is
-    conditioning on previous text (each utterance stands alone)."""
+    `locate_model` returns the model's directory with every file verified (models.ensure_whisper),
+    and is called once, by the first load: faster-whisper itself never downloads anything. The VAD
+    filter is off (the listener already cut the utterance) and so is conditioning on previous text
+    (each utterance stands alone)."""
 
     def __init__(
         self,
-        model: str = "small.en",
+        locate_model: Callable[[], Path],
         *,
         device: str = "cpu",
         compute_type: str = "int8",
-        local_files_only: bool = False,
     ) -> None:
-        self._name = model
+        self._locate_model = locate_model
         self._device = device
         self._compute_type = compute_type
-        self._local_files_only = local_files_only
         self._model: WhisperModel | None = None
         self._lock = threading.Lock()  # one transcription at a time: they share the model
 
@@ -61,10 +62,10 @@ class WhisperTranscriber:
     def _loaded(self) -> WhisperModel:
         if self._model is None:
             self._model = WhisperModel(
-                self._name,
+                str(self._locate_model()),
                 device=self._device,
                 compute_type=self._compute_type,
-                local_files_only=self._local_files_only,
+                local_files_only=True,
             )
         return self._model
 

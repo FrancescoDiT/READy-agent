@@ -8,7 +8,7 @@ import numpy as np
 import numpy.typing as npt
 from kokoro_onnx import Kokoro
 
-from ready_agent.audio.models import Fetch, ensure_kokoro
+from ready_agent.models import Fetch, ensure_kokoro
 
 type Samples = npt.NDArray[np.float32]
 
